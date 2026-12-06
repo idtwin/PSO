@@ -475,8 +475,40 @@ def test_tunnel_auto_failover_on_cloudflared_429(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(tunnel_mod, "_start_cloudflared", fake_cf)
     monkeypatch.setattr(tunnel_mod, "_start_localhost_run", fake_lhr)
+    monkeypatch.setattr(tunnel_mod, "_verify_public_health", lambda url: True)
 
     handle = tunnel_mod.start_tunnel(port=8000, provider="auto", ngrok_token="")
     assert calls == ["cloudflared", "localhost.run"]
     assert handle.provider == "localhost.run"
     assert handle.public_url == "https://demo123.lhr.life"
+
+
+def test_tunnel_auto_failover_on_error_1033_health_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    closed: list[str] = []
+
+    def fake_cf(port: int, timeout_s: float = 15.0) -> tunnel_mod.TunnelHandle:
+        return tunnel_mod.TunnelHandle(
+            provider="cloudflared",
+            public_url="https://dead-tunnel.trycloudflare.com",
+            _closer=lambda: closed.append("cloudflared"),
+        )
+
+    def fake_lhr(port: int, timeout_s: float = 18.0) -> tunnel_mod.TunnelHandle:
+        return tunnel_mod.TunnelHandle(
+            provider="localhost.run",
+            public_url="https://healthy.lhr.life",
+            _closer=lambda: closed.append("localhost.run"),
+        )
+
+    monkeypatch.setattr(tunnel_mod, "_start_cloudflared", fake_cf)
+    monkeypatch.setattr(tunnel_mod, "_start_localhost_run", fake_lhr)
+    monkeypatch.setattr(
+        tunnel_mod,
+        "_verify_public_health",
+        lambda url: url == "https://healthy.lhr.life",
+    )
+
+    handle = tunnel_mod.start_tunnel(port=8000, provider="auto", ngrok_token="")
+    assert closed == ["cloudflared"]
+    assert handle.provider == "localhost.run"
+    assert handle.public_url == "https://healthy.lhr.life"

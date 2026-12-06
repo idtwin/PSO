@@ -20,6 +20,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -153,7 +154,15 @@ def _start_cloudflared(port: int, timeout_s: float = 15.0) -> TunnelHandle:
     binary = _ensure_cloudflared_binary()
     return _start_process_tunnel(
         provider="cloudflared",
-        cmd=[binary, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+        cmd=[
+            binary,
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            "http2",
+            "--url",
+            f"http://127.0.0.1:{port}",
+        ],
         url_regex=_TRYCLOUDFLARE_RE,
         timeout_s=timeout_s,
         fail_substrings=("status 429", "failed with status", "tunnelstore request failed"),
@@ -233,16 +242,37 @@ def _start_ngrok(port: int, ngrok_token: str) -> TunnelHandle:
     return TunnelHandle(provider="ngrok", public_url=public_url, _closer=_close)
 
 
+def _verify_public_health(
+    public_url: str,
+    health_path: str = "/api/health",
+    timeout_s: float = 15.0,
+) -> bool:
+    """Confirm the public tunnel URL actually reaches FastAPI (catches Cloudflare Error 1033)."""
+    target = f"{public_url.rstrip('/')}{health_path}"
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            req = urllib.request.Request(target, headers={"User-Agent": "PSO-HealthCheck/1.0"})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.75)
+    return False
+
+
 def start_tunnel(
     port: int,
     provider: str = "auto",
     ngrok_token: str = "",
+    verify_health: bool = True,
 ) -> TunnelHandle:
     """
     Start a public HTTPS/WSS tunnel pointing to local port `port`.
 
     - `provider="auto"` tries `ngrok` (if token set), then `cloudflared`, then `localhost.run`,
-      then `pinggy` — automatically recovering from Cloudflare 429 rate limits on Colab.
+      then `pinggy` — automatically recovering from Cloudflare 429 / Error 1033 on Colab.
     """
     chosen = provider.strip().lower()
 
@@ -254,7 +284,12 @@ def start_tunnel(
         errors: list[str] = []
         for idx, cand in enumerate(candidates):
             try:
-                return start_tunnel(port=port, provider=cand, ngrok_token=ngrok_token)
+                return start_tunnel(
+                    port=port,
+                    provider=cand,
+                    ngrok_token=ngrok_token,
+                    verify_health=verify_health,
+                )
             except TunnelError as exc:
                 errors.append(f"{cand}: {exc}")
                 if idx + 1 < len(candidates):
@@ -264,18 +299,27 @@ def start_tunnel(
         raise TunnelError("All tunnel providers failed:\n" + "\n".join(errors))
 
     if chosen == "ngrok":
-        return _start_ngrok(port, ngrok_token)
-    if chosen == "cloudflared":
-        return _start_cloudflared(port)
-    if chosen == "localhost.run":
-        return _start_localhost_run(port)
-    if chosen == "pinggy":
-        return _start_pinggy(port)
+        handle = _start_ngrok(port, ngrok_token)
+    elif chosen == "cloudflared":
+        handle = _start_cloudflared(port)
+    elif chosen == "localhost.run":
+        handle = _start_localhost_run(port)
+    elif chosen == "pinggy":
+        handle = _start_pinggy(port)
+    else:
+        raise TunnelError(
+            f"Unknown tunnel provider '{provider}'. "
+            "Use 'auto', 'cloudflared', 'localhost.run', 'pinggy', or 'ngrok'."
+        )
 
-    raise TunnelError(
-        f"Unknown tunnel provider '{provider}'. "
-        "Use 'auto', 'cloudflared', 'localhost.run', 'pinggy', or 'ngrok'."
-    )
+    if verify_health and not _verify_public_health(handle.public_url):
+        handle.close()
+        raise TunnelError(
+            f"{handle.provider} tunnel opened ({handle.public_url}) but failed public "
+            "/api/health check (e.g., Error 1033)"
+        )
+
+    return handle
 
 
 def print_launch_banner(
