@@ -889,3 +889,59 @@ def test_api_design_voice_async_job_flow(
         voices_resp = client.get("/api/voices")
         assert voices_resp.status_code == 200
         assert any(v["id"] == "custom-amara" for v in voices_resp.json()["voices"])
+
+
+def test_ensure_qwen_venv_uses_without_pip_and_cleans_stale_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    stale_dir = tmp_path / "stale_venv"
+    monkeypatch.setattr(tts_mod, "QWEN_VENV_DIR", stale_dir)
+    dummy_py = tts_mod._qwen_venv_python(stale_dir)
+    dummy_py.parent.mkdir(parents=True, exist_ok=True)
+    dummy_py.write_text("", encoding="utf-8")
+    stale_marker = stale_dir / "old_marker.txt"
+    stale_marker.write_text("stale", encoding="utf-8")
+
+    commands: list[list[str]] = []
+    qwen_installed = False
+
+    def fake_which(name: str) -> str | None:
+        if name == "uv":
+            return "/usr/local/bin/uv"
+        if name == "sox":
+            return "/usr/bin/sox"
+        return None
+
+    class _FakeCompleted:
+        def __init__(self, returncode: int, stdout: str = "", stderr: str = "") -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> _FakeCompleted:
+        nonlocal qwen_installed
+        commands.append(list(cmd))
+        if cmd[-2:] == ["-c", "import qwen_tts"]:
+            return _FakeCompleted(0 if qwen_installed else 1)
+        if "-m" in cmd and "venv" in cmd:
+            dummy_py.parent.mkdir(parents=True, exist_ok=True)
+            dummy_py.write_text("", encoding="utf-8")
+            return _FakeCompleted(0)
+        if "qwen-tts" in cmd:
+            qwen_installed = True
+            return _FakeCompleted(0)
+        return _FakeCompleted(0)
+
+    monkeypatch.setattr(tts_mod.shutil, "which", fake_which)
+    monkeypatch.setattr(tts_mod.subprocess, "run", fake_run)
+
+    result = tts_mod._ensure_qwen_voice_design_python()
+    assert result == str(dummy_py)
+    assert not stale_marker.exists()
+
+    venv_cmds = [c for c in commands if "venv" in c]
+    assert len(venv_cmds) == 1
+    assert "--without-pip" in venv_cmds[0]
+    assert "--system-site-packages" in venv_cmds[0]
+    assert any("uv" in c[0] and "--python" in c and "qwen-tts" in c for c in commands)

@@ -140,15 +140,17 @@ class VoiceValidationError(ValueError):
     """Raised when an uploaded voice clone sample fails format/duration/audio checks."""
 
 
-def _qwen_venv_python(venv_dir: Path = QWEN_VENV_DIR) -> Path:
+def _qwen_venv_python(venv_dir: Path | None = None) -> Path:
+    target = venv_dir or QWEN_VENV_DIR
     if sys.platform.startswith("win"):
-        return venv_dir / "Scripts" / "python.exe"
-    return venv_dir / "bin" / "python"
+        return target / "Scripts" / "python.exe"
+    return target / "bin" / "python"
 
 
 def _ensure_qwen_voice_design_python(progress_cb: Callable[[str], None] | None = None) -> str:
     """Create or reuse an isolated venv with `qwen-tts` so Chatterbox dependencies stay untouched."""
-    venv_py = _qwen_venv_python()
+    venv_dir = QWEN_VENV_DIR
+    venv_py = _qwen_venv_python(venv_dir)
     if venv_py.exists():
         chk = subprocess.run(
             [str(venv_py), "-c", "import qwen_tts"],
@@ -159,6 +161,10 @@ def _ensure_qwen_voice_design_python(progress_cb: Callable[[str], None] | None =
         if chk.returncode == 0:
             return str(venv_py)
 
+    # Clean up any stale or half-created venv before rebuilding it cleanly.
+    if venv_dir.exists():
+        shutil.rmtree(venv_dir, ignore_errors=True)
+
     if progress_cb is not None:
         progress_cb("Installing Qwen3-TTS into isolated environment (first time takes ~1 min)...")
 
@@ -168,19 +174,42 @@ def _ensure_qwen_voice_design_python(progress_cb: Callable[[str], None] | None =
             subprocess.run(["apt-get", "update", "-qq"], check=False)
             subprocess.run(["apt-get", "install", "-y", "-qq", "sox", "libsox-fmt-all"], check=False)
 
-    if not venv_py.exists():
-        res = subprocess.run(
-            [sys.executable, "-m", "venv", "--system-site-packages", str(QWEN_VENV_DIR)],
-            capture_output=True,
-            text=True,
+    res = subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", "--system-site-packages", str(venv_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        tail = "\n".join((res.stderr or res.stdout or "").splitlines()[-8:])
+        raise RuntimeError(f"Failed to create Qwen3-TTS venv: {tail}")
+
+    uv_bin = shutil.which("uv")
+    if uv_bin:
+        install_cmd = [uv_bin, "pip", "install", "-q", "--python", str(venv_py), "qwen-tts"]
+    else:
+        pip_chk = subprocess.run(
+            [str(venv_py), "-m", "pip", "--version"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             check=False,
         )
-        if res.returncode != 0:
-            tail = "\n".join((res.stderr or res.stdout or "").splitlines()[-8:])
-            raise RuntimeError(f"Failed to create Qwen3-TTS venv: {tail}")
+        if pip_chk.returncode == 0:
+            install_cmd = [str(venv_py), "-m", "pip", "install", "-q", "qwen-tts"]
+        else:
+            install_cmd = [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "--prefix",
+                str(venv_dir),
+                "qwen-tts",
+            ]
 
     pip_res = subprocess.run(
-        [str(venv_py), "-m", "pip", "install", "-q", "qwen-tts"],
+        install_cmd,
         capture_output=True,
         text=True,
         check=False,
