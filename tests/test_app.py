@@ -615,6 +615,11 @@ def test_ollama_gpu_ready_auto_restarts_on_cpu_fallback(
         return [{"name": "test-model", "size": 5_000_000_000, "size_vram": 5_000_000_000}]
 
     monkeypatch.setattr(llm_mod, "_ollama_is_reachable", lambda root, timeout_s=1.5: True)
+    monkeypatch.setattr(
+        llm_mod,
+        "_ollama_show_model",
+        lambda root, model, timeout_s=5.0: {"template": "{{- range .Messages }}<|im_start|>{{ .Role }}\n{{ .Content }}<|im_end|>{{ end }}"},
+    )
     monkeypatch.setattr(llm_mod, "_cuda_info", lambda: (True, 15.0))
     monkeypatch.setattr(llm_mod, "_ollama_warmup_request", lambda root, model, timeout_s=90.0: None)
     monkeypatch.setattr(llm_mod, "_ollama_ps_models", fake_ps)
@@ -696,3 +701,68 @@ def test_background_ollama_warmup_does_not_block_health(
         assert res.status_code == 200
         assert elapsed < 0.25
     assert warmup_started is True
+
+
+def test_select_ollama_template_fix_for_rocinante_and_stheno() -> None:
+    rocinante = "hf.co/bartowski/Rocinante-12B-v1.1-GGUF:Q4_K_M"
+    # Raw {{ .Prompt }} or wrong Mistral [INST] template triggers ChatML fix
+    fix_raw = llm_mod._select_ollama_template_fix(rocinante, "{{ .Prompt }}")
+    assert fix_raw is not None
+    assert fix_raw[0] == "ChatML"
+    assert "<|im_start|>" in fix_raw[1] and ".Messages" in fix_raw[1]
+
+    fix_mistral = llm_mod._select_ollama_template_fix(rocinante, "[INST] {{ .Prompt }} [/INST]")
+    assert fix_mistral is not None
+    assert fix_mistral[0] == "ChatML"
+
+    # Valid ChatML already present -> no override needed
+    assert llm_mod._select_ollama_template_fix(rocinante, llm_mod.CHATML_TEMPLATE) is None
+
+    stheno = "hf.co/bartowski/L3-8B-Stheno-v3.2-GGUF:Q4_K_M"
+    fix_stheno = llm_mod._select_ollama_template_fix(stheno, "{{ .Prompt }}")
+    assert fix_stheno is not None
+    assert fix_stheno[0] == "Llama-3"
+    assert "<|start_header_id|>" in fix_stheno[1] and ".Messages" in fix_stheno[1]
+
+
+def test_ensure_ollama_gpu_ready_applies_template_alias(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = _make_test_config(tmp_path)
+    client = LLMClient(cfg)
+    rocinante = "hf.co/bartowski/Rocinante-12B-v1.1-GGUF:Q4_K_M"
+    warmed_models: list[str] = []
+
+    monkeypatch.setattr(llm_mod, "_ollama_is_reachable", lambda root, timeout_s=1.5: True)
+    monkeypatch.setattr(
+        llm_mod,
+        "_ollama_show_model",
+        lambda root, model, timeout_s=5.0: {"template": "{{ .Prompt }}"},
+    )
+    monkeypatch.setattr(
+        llm_mod,
+        "_ollama_create_templated_alias",
+        lambda root, base, tpl, stops, timeout_s=30.0: "pso-rp-deadbeef",
+    )
+    monkeypatch.setattr(
+        llm_mod,
+        "_ollama_warmup_request",
+        lambda root, model, timeout_s=90.0: warmed_models.append(model),
+    )
+    monkeypatch.setattr(
+        llm_mod,
+        "_ollama_ps_models",
+        lambda root, timeout_s=3.0: [{"name": "pso-rp-deadbeef", "size": 7_500_000_000, "size_vram": 7_500_000_000}],
+    )
+    monkeypatch.setattr(llm_mod, "_cuda_info", lambda: (True, 24.0))
+
+    result = asyncio.run(client.ensure_ollama_gpu_ready(rocinante))
+    assert result["status"] == "ready"
+    assert result["template_fixed"] is True
+    assert result["active_model"] == "pso-rp-deadbeef"
+    assert warmed_models == ["pso-rp-deadbeef"]
+    assert client._resolve_provider_and_model({"llm_provider": "ollama", "llm_model": rocinante}) == (
+        "ollama",
+        "pso-rp-deadbeef",
+    )

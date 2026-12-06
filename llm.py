@@ -8,12 +8,14 @@ and optional Google Gemini (SFW modes + free memory summarization).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from typing import Any, AsyncIterator
@@ -158,6 +160,119 @@ class SentenceSplitter:
         return []
 
 
+CHATML_TEMPLATE = (
+    "{{- range .Messages }}<|im_start|>{{ .Role }}\n"
+    "{{ .Content }}<|im_end|>\n"
+    "{{ end }}<|im_start|>assistant\n"
+)
+CHATML_STOPS = ["<|im_start|>", "<|im_end|>", "</s>"]
+
+LLAMA3_TEMPLATE = (
+    "{{- range .Messages }}<|start_header_id|>{{ .Role }}<|end_header_id|>\n\n"
+    "{{ .Content }}<|eot_id|>{{ end }}<|start_header_id|>assistant<|end_header_id|>\n\n"
+)
+LLAMA3_STOPS = ["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"]
+
+
+def _ollama_show_model(root_url: str, model: str, timeout_s: float = 5.0) -> dict[str, Any]:
+    try:
+        payload = json.dumps({"name": model}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{root_url.rstrip('/')}/api/show",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _select_ollama_template_fix(
+    model: str, existing_template: str
+) -> tuple[str, str, list[str]] | None:
+    low = (model or "").lower()
+    tpl = existing_template or ""
+    if any(k in low for k in ("rocinante", "magnum", "dolphin")):
+        if "<|im_start|>" in tpl and ".Messages" in tpl:
+            return None
+        return ("ChatML", CHATML_TEMPLATE, list(CHATML_STOPS))
+    if any(k in low for k in ("stheno", "llama-3", "llama3", "l3-")):
+        if "<|start_header_id|>" in tpl and ".Messages" in tpl:
+            return None
+        return ("Llama-3", LLAMA3_TEMPLATE, list(LLAMA3_STOPS))
+    if (
+        low.startswith("hf.co/")
+        and ".Messages" not in tpl
+        and not any(tok in tpl for tok in ("<|im_start|>", "<|start_header_id|>", "[INST]"))
+    ):
+        return ("ChatML", CHATML_TEMPLATE, list(CHATML_STOPS))
+    return None
+
+
+def _ollama_create_templated_alias(
+    root_url: str,
+    base_model: str,
+    template: str,
+    stop_tokens: list[str],
+    timeout_s: float = 30.0,
+) -> str:
+    digest = hashlib.sha1(f"{base_model}|{template}".encode("utf-8")).hexdigest()[:8]
+    alias = f"pso-rp-{digest}"
+    payload = json.dumps(
+        {
+            "model": alias,
+            "from": base_model,
+            "template": template,
+            "parameters": {
+                "stop": stop_tokens,
+                "repeat_penalty": 1.1,
+            },
+            "stream": False,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{root_url.rstrip('/')}/api/create",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            resp.read()
+        return alias
+    except Exception:
+        if not shutil.which("ollama"):
+            raise
+
+    lines = [
+        f"FROM {base_model}",
+        f'TEMPLATE """{template}"""',
+        "PARAMETER repeat_penalty 1.1",
+    ]
+    for tok in stop_tokens:
+        lines.append(f'PARAMETER stop "{tok}"')
+    modelfile_body = "\n".join(lines) + "\n"
+
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".Modelfile", encoding="utf-8", delete=False
+        ) as tmp:
+            tmp.write(modelfile_body)
+            tmp_path = tmp.name
+        subprocess.run(["ollama", "create", alias, "-f", tmp_path], check=True)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return alias
+
+
 def _ollama_root_url(base_url: str) -> str | None:
     """Return `scheme://host:port` when `base_url` targets local Ollama, else None."""
     raw = (base_url or "").strip()
@@ -277,6 +392,7 @@ class LLMClient:
         self.config = config
         self._clients: dict[str, AsyncOpenAI] = {}
         self._warmup_task: asyncio.Task[Any] | None = None
+        self._ollama_model_aliases: dict[str, str] = {}
 
     def is_configured(self, provider: str) -> bool:
         preset = PROVIDER_PRESETS.get(provider)
@@ -322,15 +438,20 @@ class LLMClient:
         model = str(settings.get("llm_model") or "").strip()
         if not model:
             model = self.config.ollama_model if provider == "ollama" else PROVIDER_PRESETS[provider]["default_model"]
+        if provider == "ollama":
+            model = self._ollama_model_aliases.get(model, model)
         return provider, model
 
     async def ensure_ollama_gpu_ready(self, model: str | None = None) -> dict[str, Any]:
         """
-        Pre-warm local Ollama model and verify GPU offloading.
+        Pre-warm local Ollama model, fix missing/mismatched HF chat templates, and verify GPU offload.
 
-        On Google Colab, `ollama serve` can silently fall back to CPU (`size_vram == 0`)
-        unless `/usr/lib64-nvidia` is on `LD_LIBRARY_PATH`. When detected on Linux with CUDA
-        present, restarts Ollama with NVIDIA library paths and re-warms the model.
+        - Many `hf.co/...` RP GGUFs (e.g. Rocinante-12B-v1.1) lack an Ollama chat template or
+          default to Mistral `[INST]` formatting, which causes the model to output training text
+          or code fragments. Creating a zero-copy templated alias fixes multi-turn RP chat.
+        - On Google Colab, `ollama serve` can silently fall back to CPU (`size_vram == 0`)
+          unless `/usr/lib64-nvidia` is on `LD_LIBRARY_PATH`. When detected on Linux with CUDA
+          present, restarts Ollama with NVIDIA library paths and re-warms the model.
         """
         root = _ollama_root_url(self.config.ollama_base_url)
         if not root:
@@ -341,15 +462,39 @@ class LLMClient:
         target_model = (model or self.config.ollama_model).strip()
         _release_torch_cuda_cache()
 
+        show_data = await asyncio.to_thread(_ollama_show_model, root, target_model)
+        fix = _select_ollama_template_fix(target_model, str(show_data.get("template") or ""))
+        active_model = target_model
+        template_fixed = False
+        if fix is not None:
+            family, tpl, stops = fix
+            try:
+                alias = await asyncio.to_thread(
+                    _ollama_create_templated_alias,
+                    root,
+                    target_model,
+                    tpl,
+                    stops,
+                )
+                self._ollama_model_aliases[target_model] = alias
+                active_model = alias
+                template_fixed = True
+                print(
+                    f"[ollama] Applied {family} chat template alias '{alias}' for {target_model}",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[ollama] Could not apply {family} template alias ({exc})", flush=True)
+
         t0 = time.perf_counter()
-        await asyncio.to_thread(_ollama_warmup_request, root, target_model)
+        await asyncio.to_thread(_ollama_warmup_request, root, active_model)
         ps_models = await asyncio.to_thread(_ollama_ps_models, root)
 
         def _extract_stats(entries: list[dict[str, Any]]) -> tuple[int, int]:
             chosen = None
             for entry in entries:
                 name = str(entry.get("name") or entry.get("model") or "")
-                if target_model and (name == target_model or target_model in name or name in target_model):
+                if active_model and (name == active_model or active_model in name or name in active_model):
                     chosen = entry
                     break
             if chosen is None and entries:
@@ -371,14 +516,14 @@ class LLMClient:
             restarted = await asyncio.to_thread(_restart_ollama_with_nvidia_libs, root, vram_gb)
             if restarted:
                 _release_torch_cuda_cache()
-                await asyncio.to_thread(_ollama_warmup_request, root, target_model)
+                await asyncio.to_thread(_ollama_warmup_request, root, active_model)
                 ps_models = await asyncio.to_thread(_ollama_ps_models, root)
                 size, size_vram = _extract_stats(ps_models)
 
         elapsed = time.perf_counter() - t0
         gpu_pct = (100.0 * size_vram / size) if size > 0 else 0.0
         print(
-            f"[ollama] Ready: {target_model} — GPU offload: {gpu_pct:.0f}% "
+            f"[ollama] Ready: {active_model} — GPU offload: {gpu_pct:.0f}% "
             f"({size_vram / 1e9:.2f}/{size / 1e9:.2f} GB VRAM) in {elapsed:.1f}s",
             flush=True,
         )
@@ -392,6 +537,8 @@ class LLMClient:
         return {
             "status": "ready",
             "model": target_model,
+            "active_model": active_model,
+            "template_fixed": template_fixed,
             "size": size,
             "size_vram": size_vram,
             "gpu_pct": gpu_pct,
@@ -449,8 +596,9 @@ class LLMClient:
         temperature: float = 0.88,
     ) -> AsyncIterator[str]:
         """Yield streamed token deltas, stopping immediately on `cancel_event`."""
-        provider, model = self._resolve_provider_and_model(settings)
+        provider, _ = self._resolve_provider_and_model(settings)
         await self._await_warmup_if_running(provider)
+        provider, model = self._resolve_provider_and_model(settings)
         client, preset = self._get_client(provider)
 
         try:
@@ -501,8 +649,9 @@ class LLMClient:
         temperature: float = 0.85,
     ) -> str:
         """Run a non-streaming completion call."""
-        provider, model = self._resolve_provider_and_model(settings)
+        provider, _ = self._resolve_provider_and_model(settings)
         await self._await_warmup_if_running(provider)
+        provider, model = self._resolve_provider_and_model(settings)
         client, preset = self._get_client(provider)
         try:
             resp = await client.chat.completions.create(
