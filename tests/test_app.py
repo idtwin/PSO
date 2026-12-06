@@ -1,0 +1,436 @@
+"""
+tests/test_app.py — Automated test suite for auth, Drive memory, persona, LLM splitting,
+voice cloning validation, REST endpoints, and the WebSocket voice/text pipeline.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, AsyncIterator
+
+import numpy as np
+import pytest
+import soundfile as sf
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+os.environ.setdefault("COMPANION_DATA_DIR", str(Path(tempfile.gettempdir()) / "pso_test_import"))
+
+from app import create_app
+from config import AppConfig, load_config, recommend_ollama_model
+from llm import LLMClient, SentenceSplitter, normalize_spoken_text
+from memory_store import MemoryStore
+from persona import build_system_prompt
+from tts import TTSEngine, VoiceValidationError
+
+
+def _make_wav_bytes(tmp_path: Path, name: str, duration_s: float, amp: float = 0.25, sr: int = 24000) -> bytes:
+    t = np.linspace(0.0, duration_s, int(sr * duration_s), endpoint=False, dtype=np.float32)
+    wave = (amp * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    path = tmp_path / name
+    sf.write(path, wave, sr, subtype="PCM_16")
+    return path.read_bytes()
+
+
+class FakeLLM(LLMClient):
+    """Deterministic async mock LLM for tests (no external network calls)."""
+
+    def __init__(self, config: AppConfig, reply_text: str = "Hey handsome [chuckle]. How was your night?") -> None:
+        super().__init__(config)
+        self.reply_text = reply_text
+        self.calls = 0
+
+    def is_configured(self, provider: str) -> bool:
+        return True
+
+    async def stream_reply(
+        self,
+        messages: list[dict[str, str]],
+        settings: dict[str, Any],
+        cancel_event: asyncio.Event | None = None,
+        max_tokens: int = 150,
+        temperature: float = 0.88,
+    ) -> AsyncIterator[str]:
+        self.calls += 1
+        words = self.reply_text.split(" ")
+        for idx, word in enumerate(words):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            yield word + (" " if idx < len(words) - 1 else "")
+            await asyncio.sleep(0.005)
+
+    async def summarize_memory(
+        self,
+        current_memory: dict[str, Any],
+        recent_turns: list[dict[str, Any]],
+        settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        updated = dict(current_memory)
+        updated["user_name"] = "Alex"
+        prefs = list(updated.get("preferences") or [])
+        if "late-night talks" not in prefs:
+            prefs.append("late-night talks")
+        updated["preferences"] = prefs
+        updated["last_session_summary"] = f"Chatted across {len(recent_turns)} logged turns."
+        return updated
+
+
+class FakeSTT:
+    """Mock STT returning a deterministic transcript for non-empty PCM audio."""
+
+    def transcribe_pcm16(self, pcm_bytes: bytes, sample_rate: int = 16000) -> str:
+        if len(pcm_bytes) < 100:
+            return ""
+        return "Hey Luna, I missed hearing your voice tonight."
+
+
+class FakeTTS(TTSEngine):
+    """Mock TTS generating short synthetic PCM16 tones instead of loading Chatterbox weights."""
+
+    def synthesize_pcm16(
+        self,
+        text: str,
+        voice_id: str,
+        cancel_event: asyncio.Event | None = None,
+    ) -> tuple[bytes, int]:
+        if cancel_event is not None and cancel_event.is_set():
+            return b"", 24000
+        # Ensure requested voice exists
+        self.get_voice(voice_id)
+        samples = (0.1 * np.sin(np.linspace(0, 40, 2400, dtype=np.float32))).astype(np.float32)
+        pcm = (samples * 32767.0).astype("<i2").tobytes()
+        return pcm, 24000
+
+
+def _make_test_config(tmp_path: Path) -> AppConfig:
+    starter_dir = tmp_path / "starter_voices"
+    starter_dir.mkdir(parents=True, exist_ok=True)
+    # Create one starter voice in tmp_path so tests are isolated from repo voices/
+    wav_bytes = _make_wav_bytes(tmp_path, "velvet_src.wav", duration_s=5.0)
+    (starter_dir / "velvet.wav").write_bytes(wav_bytes)
+    (starter_dir / "catalog.json").write_text(
+        json.dumps(
+            [
+                {
+                    "id": "velvet",
+                    "name": "Velvet",
+                    "description": "Warm and sultry",
+                    "filename": "velvet.wav",
+                    "preview_text": "Hey there [sigh], glad you called.",
+                    "duration_s": 5.0,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return AppConfig(
+        data_dir=tmp_path / "drive_data",
+        starter_voices_dir=starter_dir,
+        ui_dir=ROOT / "ui",
+        openrouter_api_key="test-openrouter-key",
+        venice_api_key="",
+        gemini_api_key="",
+        hf_token="",
+        daily_api_key="",
+        ngrok_authtoken="",
+        app_pin="246810",
+        session_token="test-session-token-xyz",
+        whisper_model_size="small.en",
+        port=8000,
+    )
+
+
+# ------------------------------------------------------------------
+# Unit Tests: MemoryStore, Persona, LLM Sanitizer/Splitter, Voice Validation
+# ------------------------------------------------------------------
+def test_memory_store_roundtrip_and_forget(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "AI_Companion")
+    settings = store.load_settings()
+    assert settings["persona_name"] == "Luna"
+    assert settings["intensity"] == "FLIRTY"
+
+    updated = store.save_settings({"persona_name": "Mia", "intensity": "UNFILTERED", "vad_threshold": 0.7})
+    assert updated["persona_name"] == "Mia"
+    assert updated["intensity"] == "UNFILTERED"
+    assert updated["vad_threshold"] == 0.7
+
+    store.append_chat_turn("sess-1", "user", "Had a long day.", "FLIRTY")
+    store.append_chat_turn("sess-1", "assistant", "Come unwind with me.", "FLIRTY")
+    hist = store.get_recent_history(limit=10)
+    assert len(hist) == 2
+    assert hist[0]["session_id"] == "sess-1"
+
+    mem = store.save_memory({"user_name": "Jordan", "preferences": ["vinyl", "Vinyl", "rain"]})
+    assert mem["user_name"] == "Jordan"
+    assert mem["preferences"] == ["vinyl", "rain"]
+    assert "Jordan" in store.format_memory_for_prompt(mem)
+
+    cleared = store.forget_everything()
+    assert cleared["user_name"] == ""
+    assert store.get_recent_history(limit=10) == []
+
+
+def test_persona_intensity_and_memory_injection() -> None:
+    base_settings = {
+        "persona_name": "Scarlett",
+        "pet_name": "baby",
+        "backstory": "Loves midnight drives.",
+        "extra_instructions": "Be extra teasing.",
+        "intensity": "SWEET",
+    }
+    sweet_prompt = build_system_prompt(base_settings, "- User's name: Sam")
+    assert "STRICTLY WORK-SAFE" in sweet_prompt
+    assert "Scarlett" in sweet_prompt
+    assert "Sam" in sweet_prompt
+    assert "Be extra teasing." in sweet_prompt
+
+    flirty_prompt = build_system_prompt({**base_settings, "intensity": "FLIRTY"}, "none")
+    assert "WORK-SAFE / PG-13" in flirty_prompt
+
+    spicy_prompt = build_system_prompt({**base_settings, "intensity": "SPICY"}, "none")
+    assert "SUGGESTIVE & HEATED" in spicy_prompt
+
+    unfiltered_prompt = build_system_prompt({**base_settings, "intensity": "UNFILTERED"}, "none")
+    assert "Content restrictions are removed" in unfiltered_prompt
+    assert "[laugh]" in unfiltered_prompt
+
+
+def test_llm_normalize_and_sentence_splitter() -> None:
+    raw = '<think>internal reasoning</think>Luna: *smiles softly* Hey [chuckle], "you" [moan] ready? (winks)'
+    cleaned = normalize_spoken_text(raw, persona_name="Luna")
+    assert cleaned == "Hey [chuckle], you ready?"
+
+    splitter = SentenceSplitter()
+    chunks: list[str] = []
+    for tok in ["Hey [clear ", "throat] babe, ", "I missed ", "you today! ", "How are ", "you holding up?"]:
+        chunks.extend(splitter.feed(tok))
+    chunks.extend(splitter.flush())
+    assert len(chunks) == 2
+    assert chunks[0] == "Hey [clear throat] babe, I missed you today!"
+    assert chunks[1] == "How are you holding up?"
+
+
+def test_voice_clone_validation_rules(tmp_path: Path) -> None:
+    cfg = _make_test_config(tmp_path)
+    engine = TTSEngine(cfg.starter_voices_dir, cfg.custom_voices_dir, cfg.voice_previews_dir)
+
+    # 1. Invalid extension
+    with pytest.raises(VoiceValidationError, match="Unsupported audio format"):
+        engine.save_custom_voice("bad.txt", b"hello", "Bad")
+
+    # 2. Too short (< 3.0s)
+    short_wav = _make_wav_bytes(tmp_path, "short.wav", duration_s=1.5)
+    with pytest.raises(VoiceValidationError, match="Clip duration is 1.5s"):
+        engine.save_custom_voice("short.wav", short_wav, "Too Short")
+
+    # 3. Too long (> 15.0s)
+    long_wav = _make_wav_bytes(tmp_path, "long.wav", duration_s=17.0)
+    with pytest.raises(VoiceValidationError, match="Clip duration is 17.0s"):
+        engine.save_custom_voice("long.wav", long_wav, "Too Long")
+
+    # 4. Silent clip
+    silent_wav = _make_wav_bytes(tmp_path, "silent.wav", duration_s=5.0, amp=0.0)
+    with pytest.raises(VoiceValidationError, match="silent"):
+        engine.save_custom_voice("silent.wav", silent_wav, "Silent")
+
+    # 5. Valid 6s clip succeeds
+    valid_wav = _make_wav_bytes(tmp_path, "valid.wav", duration_s=6.0, amp=0.3)
+    created = engine.save_custom_voice("valid.wav", valid_wav, "Late Night Mia")
+    assert created["id"] == "custom-late-night-mia"
+    assert created["is_custom"] is True
+    assert any(v["id"] == "custom-late-night-mia" for v in engine.list_voices())
+
+    # Starter cannot be deleted, custom can
+    with pytest.raises(VoiceValidationError):
+        engine.delete_custom_voice("velvet")
+    assert engine.delete_custom_voice("custom-late-night-mia") is True
+    assert not any(v["id"] == "custom-late-night-mia" for v in engine.list_voices())
+
+
+# ------------------------------------------------------------------
+# Integration Tests: Auth, REST Endpoints & WebSocket Voice Loop
+# ------------------------------------------------------------------
+def test_auth_rest_and_websocket_pipeline(tmp_path: Path) -> None:
+    cfg = _make_test_config(tmp_path)
+    store = MemoryStore(cfg.data_dir)
+    app = create_app(
+        config=cfg,
+        store=store,
+        llm=FakeLLM(cfg),
+        stt=FakeSTT(),  # type: ignore[arg-type]
+        tts=FakeTTS(cfg.starter_voices_dir, cfg.custom_voices_dir, cfg.voice_previews_dir),
+    )
+
+    with TestClient(app) as client:
+        # Health is public; bootstrap requires auth
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/bootstrap").status_code == 401
+
+        # Unauthenticated WebSocket rejected with 4401
+        with client.websocket_connect("/ws") as bad_ws:
+            msg = bad_ws.receive()
+            assert msg["type"] == "websocket.close"
+            assert msg["code"] == 4401
+
+        # Wrong PIN rejected, valid PIN sets auth cookie
+        assert client.post("/api/auth", json={"pin": "000000"}).status_code == 401
+        assert client.post("/api/auth", json={"pin": "246810"}).status_code == 200
+
+        boot = client.get("/api/bootstrap")
+        assert boot.status_code == 200
+        boot_data = boot.json()
+        assert boot_data["settings"]["persona_name"] == "Luna"
+        assert len(boot_data["voices"]) == 1
+
+        # Update settings + preview voice
+        upd = client.post("/api/settings", json={"intensity": "SPICY", "persona_name": "Aria"})
+        assert upd.status_code == 200
+        assert upd.json()["settings"]["intensity"] == "SPICY"
+
+        prev = client.get("/api/voices/velvet/preview")
+        assert prev.status_code == 200
+        assert prev.headers["content-type"] == "audio/wav"
+
+        # Upload valid custom voice clone
+        valid_wav = _make_wav_bytes(tmp_path, "clone.wav", duration_s=5.5)
+        up_resp = client.post(
+            "/api/voices/clone",
+            data={"name": "Aria Custom"},
+            files={"file": ("clone.wav", valid_wav, "audio/wav")},
+        )
+        assert up_resp.status_code == 200
+        assert up_resp.json()["voice"]["id"] == "custom-aria-custom"
+
+        # Invalid clone returns 400 with clear error message
+        bad_wav = _make_wav_bytes(tmp_path, "short.wav", duration_s=1.2)
+        bad_resp = client.post(
+            "/api/voices/clone",
+            data={"name": "Too Short"},
+            files={"file": ("short.wav", bad_wav, "audio/wav")},
+        )
+        assert bad_resp.status_code == 400
+        assert "1.2s" in bad_resp.json()["detail"]
+
+        # WebSocket voice + text + barge-in flow
+        with client.websocket_connect("/ws") as ws:
+            init_ev = ws.receive_json()
+            assert init_ev["type"] == "state" and init_ev["state"] == "idle"
+
+            # 1. Start call -> memory-aware greeting + audio
+            ws.send_json({"type": "start_call"})
+            events = []
+            got_audio = False
+            while True:
+                raw = ws.receive()
+                if raw.get("bytes") is not None:
+                    got_audio = True
+                elif raw.get("text") is not None:
+                    ev = json.loads(raw["text"])
+                    events.append(ev)
+                    if ev.get("type") == "state" and ev.get("state") == "listening":
+                        break
+            assert got_audio is True
+            assert any(e.get("type") == "assistant_done" for e in events)
+
+            # 2. Send binary 16kHz PCM voice turn -> transcript + reply + audio
+            pcm_in = (0.2 * np.ones(16000, dtype=np.float32) * 32767.0).astype("<i2").tobytes()
+            ws.send_bytes(pcm_in)
+            seen_transcript = False
+            seen_done = False
+            while True:
+                raw = ws.receive()
+                if raw.get("text") is not None:
+                    ev = json.loads(raw["text"])
+                    if ev.get("type") == "transcript":
+                        seen_transcript = True
+                    if ev.get("type") == "assistant_done":
+                        seen_done = True
+                    if ev.get("type") == "state" and ev.get("state") == "listening":
+                        break
+            assert seen_transcript is True
+            assert seen_done is True
+
+            # 3. Interrupt / barge-in
+            ws.send_json({"type": "text_message", "text": "Tell me more", "speak": True})
+            ws.send_json({"type": "interrupt"})
+            saw_interrupted = False
+            for _ in range(12):
+                raw = ws.receive()
+                if raw.get("text") is not None:
+                    ev = json.loads(raw["text"])
+                    if ev.get("type") == "interrupted":
+                        saw_interrupted = True
+                        break
+            assert saw_interrupted is True
+
+            # 4. End call flushes memory update
+            ws.send_json({"type": "end_call"})
+            saw_mem_update = False
+            for _ in range(10):
+                raw = ws.receive()
+                if raw.get("text") is not None:
+                    ev = json.loads(raw["text"])
+                    if ev.get("type") == "memory_updated":
+                        saw_mem_update = True
+                        break
+            assert saw_mem_update is True
+
+        # Verify persisted memory & forget dialog flow
+        mem_resp = client.get("/api/memory")
+        assert mem_resp.status_code == 200
+        assert mem_resp.json()["memory"]["user_name"] == "Alex"
+
+        del_mem = client.delete("/api/memory")
+        assert del_mem.status_code == 200
+        assert del_mem.json()["memory"]["user_name"] == ""
+
+
+def test_qr_token_unlock_cookie_on_root(tmp_path: Path) -> None:
+    cfg = _make_test_config(tmp_path)
+    app = create_app(
+        config=cfg,
+        store=MemoryStore(cfg.data_dir),
+        llm=FakeLLM(cfg),
+        stt=FakeSTT(),  # type: ignore[arg-type]
+        tts=FakeTTS(cfg.starter_voices_dir, cfg.custom_voices_dir, cfg.voice_previews_dir),
+    )
+    with TestClient(app) as client:
+        res = client.get(f"/?token={cfg.session_token}")
+        assert res.status_code == 200
+        # Subsequent request relies purely on HttpOnly cookie set by GET /?token=...
+        assert client.get("/api/bootstrap").status_code == 200
+
+
+def test_zero_subscription_ollama_default_and_gpu_tiers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in ("OPENROUTER_API_KEY", "VENICE_API_KEY", "GEMINI_API_KEY", "OLLAMA_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+
+    cfg = load_config(data_dir=tmp_path / "zero_cost_drive")
+    store = MemoryStore(cfg.data_dir)
+    settings = store.load_settings()
+    assert settings["llm_provider"] == "ollama"
+    assert "Stheno" in settings["llm_model"]
+
+    status = cfg.provider_status()
+    assert status["ollama"]["configured"] is True
+    assert status["ollama"]["requires_api_key"] is False
+    assert status["ollama"]["supports_unfiltered"] is True
+
+    client = LLMClient(cfg)
+    assert client.is_configured("ollama") is True
+    assert client.is_configured("openrouter") is False
+
+    t4_model, t4_ctx = recommend_ollama_model(15.0)
+    l4_model, l4_ctx = recommend_ollama_model(24.0)
+    a100_model, a100_ctx = recommend_ollama_model(40.0)
+    assert "8B-Stheno" in t4_model and t4_ctx == 4096
+    assert "Rocinante-12B" in l4_model and l4_ctx == 8192
+    assert "Dolphin-Mistral-24B" in a100_model and a100_ctx == 8192

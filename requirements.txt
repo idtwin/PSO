@@ -1,0 +1,37 @@
+# Core web server & WebSocket transport
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+websockets>=13.0
+httpx>=0.27.0
+
+# LLM client (OpenAI-compatible for OpenRouter, Venice.ai, and optional Gemini)
+openai>=1.55.0
+
+# Speech-to-Text (Whisper on T4 GPU)
+faster-whisper>=1.1.0
+
+# Audio I/O, resampling, and validation
+soundfile>=0.12.1
+scipy>=1.13.0
+librosa>=0.10.2
+pydub>=0.25.1
+
+# Chatterbox TTS Turbo runtime dependencies
+# NOTE: chatterbox-tts itself is installed separately with --no-deps in colab_launch.ipynb
+# so it does not downgrade Colab's PyTorch or NumPy versions.
+resemble-perth
+conformer
+s3tokenizer
+diffusers>=0.29.0
+safetensors>=0.4.5
+omegaconf>=2.3.0
+einops>=0.8.0
+transformers>=4.46.0
+accelerate>=1.0.0
+huggingface-hub>=0.26.0
+
+# Colab launch helpers (QR codes, async loop patch, optional ngrok tunnel)
+qrcode[pil]>=8.0
+nest-asyncio>=1.6.0
+pyngrok>=7.2.0

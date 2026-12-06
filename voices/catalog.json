@@ -1,0 +1,50 @@
+[
+  {
+    "id": "velvet",
+    "name": "Velvet",
+    "description": "Warm, low, sultry late-night tone",
+    "filename": "velvet.wav",
+    "preview_text": "Hey there [sigh], I've been thinking about you all evening. Come keep me company.",
+    "duration_s": 9.43
+  },
+  {
+    "id": "honey",
+    "name": "Honey",
+    "description": "Sweet, tender, affectionate girlfriend vibe",
+    "filename": "honey.wav",
+    "preview_text": "Hey baby [chuckle], I missed your voice today. Tell me how your night is going.",
+    "duration_s": 7.79
+  },
+  {
+    "id": "spark",
+    "name": "Spark",
+    "description": "Playful, bright, teasing energy",
+    "filename": "spark.wav",
+    "preview_text": "Well look who finally showed up [laugh]. Think you can handle me tonight?",
+    "duration_s": 6.83
+  },
+  {
+    "id": "scarlett",
+    "name": "Scarlett",
+    "description": "Confident, smooth, commanding presence",
+    "filename": "scarlett.wav",
+    "preview_text": "Take a slow breath and listen closely [shush]. You're all mine tonight.",
+    "duration_s": 6.4
+  },
+  {
+    "id": "whisper",
+    "name": "Whisper",
+    "description": "Soft, gentle, breathy closeness",
+    "filename": "whisper.wav",
+    "preview_text": "Hey [sigh]... I was hoping you'd call. Stay close on the line with me.",
+    "duration_s": 9.86
+  },
+  {
+    "id": "chloe",
+    "name": "Chloe",
+    "description": "Warm British velvet, poised & flirty",
+    "filename": "chloe.wav",
+    "preview_text": "Hello darling [chuckle], it's lovely hearing you. Tell me what you're up to.",
+    "duration_s": 6.93
+  }
+]
