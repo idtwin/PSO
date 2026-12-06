@@ -29,7 +29,7 @@ from config import AppConfig, load_config, recommend_ollama_model
 from llm import LLMClient, SentenceSplitter, normalize_spoken_text
 from memory_store import MemoryStore
 from persona import build_system_prompt
-from tts import TTSEngine, VoiceValidationError
+from tts import TTSEngine, VoiceValidationError, _patch_chatterbox_numpy2_float32
 
 
 def _make_wav_bytes(tmp_path: Path, name: str, duration_s: float, amp: float = 0.25, sr: int = 24000) -> bytes:
@@ -434,3 +434,24 @@ def test_zero_subscription_ollama_default_and_gpu_tiers(tmp_path: Path, monkeypa
     assert "8B-Stheno" in t4_model and t4_ctx == 4096
     assert "Rocinante-12B" in l4_model and l4_ctx == 8192
     assert "Dolphin-Mistral-24B" in a100_model and a100_ctx == 8192
+
+
+def test_patch_chatterbox_numpy2_float32() -> None:
+    class FakeModule:
+        @staticmethod
+        def norm_loudness(wav: np.ndarray, sr: int) -> np.ndarray:
+            # Reproduces NumPy 2.x NEP 50 float32 * float64 -> float64 promotion
+            return wav * np.float64(1.25)
+
+    class FakeModel:
+        def norm_loudness(self, wav: np.ndarray, sr: int) -> np.ndarray:
+            return wav * np.float64(0.75)
+
+    mod = FakeModule()
+    model = FakeModel()
+    _patch_chatterbox_numpy2_float32(tts_turbo_mod=mod, model=model)
+    _patch_chatterbox_numpy2_float32(tts_turbo_mod=mod, model=model)  # idempotent
+
+    src = np.ones(128, dtype=np.float32) * 0.5
+    assert mod.norm_loudness(src, 24000).dtype == np.float32
+    assert model.norm_loudness(src, 24000).dtype == np.float32

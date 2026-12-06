@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import inspect
 import io
 import json
@@ -33,6 +34,73 @@ from config import (
     VOICE_MAX_SECONDS,
     VOICE_MIN_SECONDS,
 )
+
+
+def _cast_float32_audio(val: Any) -> Any:
+    if isinstance(val, np.ndarray) and val.dtype == np.float64:
+        return val.astype(np.float32)
+    if hasattr(val, "dtype") and str(val.dtype) == "torch.float64" and hasattr(val, "float"):
+        return val.float()
+    return val
+
+
+def _wrap_float32_fn(fn: Any) -> Any:
+    if getattr(fn, "_pso_float_patched", False):
+        return fn
+
+    @functools.wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        return _cast_float32_audio(fn(*args, **kwargs))
+
+    _wrapped._pso_float_patched = True  # type: ignore[attr-defined]
+    return _wrapped
+
+
+def _patch_chatterbox_numpy2_float32(tts_turbo_mod: Any = None, model: Any = None) -> None:
+    """
+    Work around NumPy 2.x (NEP 50) float32 * np.float64 -> float64 promotion in Chatterbox.
+
+    In Python 3.13 / NumPy 2.x, `pyloudnorm` returns a `np.float64` scalar, promoting
+    reference WAV arrays from `float32` to `float64` and causing PyTorch's S3Tokenizer
+    to raise `expected scalar type Float but found Double`.
+    """
+    try:
+        import pyloudnorm as ln  # type: ignore
+
+        meter_cls = getattr(ln, "Meter", None)
+        orig_int = getattr(meter_cls, "integrated_loudness", None)
+        if orig_int is not None and not getattr(orig_int, "_pso_float_patched", False):
+            @functools.wraps(orig_int)
+            def _patched_integrated(self_meter: Any, data: Any) -> float:
+                return float(orig_int(self_meter, data))
+
+            _patched_integrated._pso_float_patched = True  # type: ignore[attr-defined]
+            meter_cls.integrated_loudness = _patched_integrated  # type: ignore[method-assign]
+
+        norm_mod = getattr(ln, "normalize", None)
+        orig_norm = getattr(norm_mod, "loudness", None)
+        if orig_norm is not None and not getattr(orig_norm, "_pso_float_patched", False):
+            @functools.wraps(orig_norm)
+            def _patched_loudness(data: Any, input_loudness: Any, target_loudness: Any) -> Any:
+                out = orig_norm(data, float(input_loudness), float(target_loudness))
+                if isinstance(data, np.ndarray) and data.dtype == np.float32:
+                    return _cast_float32_audio(out)
+                return out
+
+            _patched_loudness._pso_float_patched = True  # type: ignore[attr-defined]
+            norm_mod.loudness = _patched_loudness
+    except ImportError:
+        pass
+
+    if tts_turbo_mod is not None and callable(getattr(tts_turbo_mod, "norm_loudness", None)):
+        tts_turbo_mod.norm_loudness = _wrap_float32_fn(tts_turbo_mod.norm_loudness)
+
+    if model is not None:
+        cls = model.__class__
+        if callable(getattr(cls, "norm_loudness", None)):
+            cls.norm_loudness = _wrap_float32_fn(cls.norm_loudness)
+        if "norm_loudness" in getattr(model, "__dict__", {}) and callable(model.norm_loudness):
+            model.norm_loudness = _wrap_float32_fn(model.norm_loudness)
 
 
 class VoiceValidationError(ValueError):
@@ -73,10 +141,12 @@ class TTSEngine:
                 return self._model
 
             import torch
+            import chatterbox.tts_turbo as tts_turbo_mod  # type: ignore
             from chatterbox.tts_turbo import ChatterboxTurboTTS  # type: ignore
 
             device = "cuda" if torch.cuda.is_available() else "cpu"
             model = ChatterboxTurboTTS.from_pretrained(device=device)
+            _patch_chatterbox_numpy2_float32(tts_turbo_mod=tts_turbo_mod, model=model)
 
             self._prepare_params = set(inspect.signature(model.prepare_conditionals).parameters.keys())
             self._generate_params = set(inspect.signature(model.generate).parameters.keys())
