@@ -23,6 +23,8 @@ pydub>=0.25.1
 resemble-perth
 conformer
 s3tokenizer
+pyloudnorm>=0.1.1
+pykakasi>=2.2.1
 diffusers>=0.29.0
 safetensors>=0.4.5
 omegaconf>=2.3.0
