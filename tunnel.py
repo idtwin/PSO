@@ -43,6 +43,15 @@ class TunnelHandle:
     provider: str
     public_url: str
     _closer: Callable[[], None]
+    _is_alive: Callable[[], bool] | None = None
+
+    def is_alive(self) -> bool:
+        if self._is_alive is None:
+            return True
+        try:
+            return bool(self._is_alive())
+        except Exception:
+            return False
 
     def close(self) -> None:
         try:
@@ -97,6 +106,7 @@ def _start_process_tunnel(
     )
 
     done_event = threading.Event()
+    closed_by_user = threading.Event()
     recent_lines: list[str] = []
     public_url: str | None = None
     failure_reason: str | None = None
@@ -123,6 +133,8 @@ def _start_process_tunnel(
                         done_event.set()
         finally:
             done_event.set()
+            if public_url and not closed_by_user.is_set():
+                print(f"\n[tunnel] {provider} disconnected unexpectedly (exit={proc.poll()}).")
 
     thread = threading.Thread(target=_reader, daemon=True)
     thread.start()
@@ -140,6 +152,7 @@ def _start_process_tunnel(
         raise TunnelError(f"{provider} failed to return a public URL: {detail}")
 
     def _close() -> None:
+        closed_by_user.set()
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -147,7 +160,12 @@ def _start_process_tunnel(
             except subprocess.TimeoutExpired:
                 proc.kill()
 
-    return TunnelHandle(provider=provider, public_url=public_url, _closer=_close)
+    return TunnelHandle(
+        provider=provider,
+        public_url=public_url,
+        _closer=_close,
+        _is_alive=lambda: proc.poll() is None,
+    )
 
 
 def _start_cloudflared(port: int, timeout_s: float = 15.0) -> TunnelHandle:
@@ -183,7 +201,11 @@ def _start_localhost_run(port: int, timeout_s: float = 18.0) -> TunnelHandle:
             "-o",
             f"UserKnownHostsFile={os.devnull}",
             "-o",
-            "ServerAliveInterval=30",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-o",
+            "ExitOnForwardFailure=yes",
             "-o",
             "ConnectTimeout=10",
             "-R",
@@ -211,7 +233,11 @@ def _start_pinggy(port: int, timeout_s: float = 18.0) -> TunnelHandle:
             "-o",
             f"UserKnownHostsFile={os.devnull}",
             "-o",
-            "ServerAliveInterval=30",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-o",
+            "ExitOnForwardFailure=yes",
             "-o",
             "ConnectTimeout=10",
             f"-R0:127.0.0.1:{port}",

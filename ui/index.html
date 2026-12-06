@@ -1100,6 +1100,7 @@
         speakerMuted: false,
         headphoneDismissed: false,
         ws: null,
+        wsToken: "",
         wsPingTimer: null,
         callStartMs: 0,
         callTimerInterval: null,
@@ -1463,81 +1464,176 @@
       // ------------------------------------------------------------------
       // WebSocket Connection & Events
       // ------------------------------------------------------------------
-      function connectWebSocket() {
-        return new Promise((resolve, reject) => {
-          if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-            resolve(state.ws);
-            return;
-          }
-          const proto = location.protocol === "https:" ? "wss:" : "ws:";
-          const ws = new WebSocket(`${proto}//${location.host}/ws`);
-          ws.binaryType = "arraybuffer";
+      async function probeServerHealth(timeoutMs = 4000) {
+        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+        try {
+          const res = await fetch("/api/health", {
+            cache: "no-store",
+            signal: ctrl ? ctrl.signal : undefined,
+          });
+          return Boolean(res && res.ok);
+        } catch (_) {
+          return false;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
 
-          ws.onopen = () => {
-            state.ws = ws;
-            clearInterval(state.wsPingTimer);
-            state.wsPingTimer = setInterval(() => {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "ping" }));
+      async function connectWebSocket() {
+        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+          return state.ws;
+        }
+
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const qs = state.wsToken ? `?token=${encodeURIComponent(state.wsToken)}` : "";
+        const wsUrl = `${proto}//${location.host}/ws${qs}`;
+
+        const openOnce = (timeoutMs = 10000) =>
+          new Promise((resolve, reject) => {
+            const ws = new WebSocket(wsUrl);
+            ws.binaryType = "arraybuffer";
+            let opened = false;
+            let settled = false;
+            let errFallbackTimer = null;
+
+            const cleanupTimers = () => {
+              clearTimeout(connectTimer);
+              if (errFallbackTimer) {
+                clearTimeout(errFallbackTimer);
+                errFallbackTimer = null;
               }
-            }, 20000);
-            resolve(ws);
-          };
+            };
 
-          ws.onerror = () => reject(new Error("WebSocket connection failed."));
+            const connectTimer = setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              try { ws.close(); } catch (_) {}
+              const err = new Error("WebSocket handshake timed out.");
+              err.closeCode = "timeout";
+              reject(err);
+            }, timeoutMs);
 
-          ws.onclose = (ev) => {
-            clearInterval(state.wsPingTimer);
-            if (state.ws === ws) state.ws = null;
-            if (ev.code === 4401) {
-              $("authOverlay").classList.remove("hidden");
-            }
-          };
+            ws.onopen = () => {
+              cleanupTimers();
+              opened = true;
+              settled = true;
+              state.ws = ws;
+              clearInterval(state.wsPingTimer);
+              state.wsPingTimer = setInterval(() => {
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify({ type: "ping" }));
+                }
+              }, 20000);
+              resolve(ws);
+            };
 
-          ws.onmessage = (ev) => {
-            if (ev.data instanceof ArrayBuffer) {
-              if (state.suppressAudioUntilNextTurn) return;
-              playPcm16Chunk(ev.data);
-              return;
-            }
-            let msg;
-            try { msg = JSON.parse(ev.data); } catch (_) { return; }
+            ws.onerror = () => {
+              if (settled || errFallbackTimer) return;
+              errFallbackTimer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                cleanupTimers();
+                const err = new Error("WebSocket connection failed.");
+                err.closeCode = "network";
+                reject(err);
+              }, 1200);
+            };
 
-            if (msg.type === "state") {
-              if (state.callActive || msg.state === "idle") {
-                setCallState(msg.state);
+            ws.onclose = (ev) => {
+              cleanupTimers();
+              clearInterval(state.wsPingTimer);
+              if (state.ws === ws) state.ws = null;
+
+              if (!opened && !settled) {
+                settled = true;
+                const err = new Error("WebSocket handshake failed.");
+                err.closeCode = ev.code;
+                err.closeReason = ev.reason || "";
+                reject(err);
+                return;
               }
-            } else if (msg.type === "interrupted") {
-              stopAllPlayback();
-            } else if (msg.type === "transcript") {
-              $("captionUserText").textContent = msg.text;
-              appendChatBubble("user", msg.text);
-              state.streamingBotText = "";
-            } else if (msg.type === "assistant_delta") {
-              if (state.lastTurnId !== msg.turn_id) {
-                state.lastTurnId = msg.turn_id;
+
+              if (ev.code === 4401) {
+                $("authOverlay").classList.remove("hidden");
+                if (state.callActive) endCall();
+              } else if (state.callActive) {
+                showCallWarning(
+                  `Connection to Colab lost (code ${ev.code || "closed"}). Tap End Call, then Start Call to reconnect.`
+                );
+              }
+            };
+
+            ws.onmessage = (ev) => {
+              if (ev.data instanceof ArrayBuffer) {
+                if (state.suppressAudioUntilNextTurn) return;
+                playPcm16Chunk(ev.data);
+                return;
+              }
+              let msg;
+              try { msg = JSON.parse(ev.data); } catch (_) { return; }
+
+              if (msg.type === "state") {
+                if (state.callActive || msg.state === "idle") {
+                  setCallState(msg.state);
+                }
+              } else if (msg.type === "interrupted") {
+                stopAllPlayback();
+              } else if (msg.type === "transcript") {
+                $("captionUserText").textContent = msg.text;
+                appendChatBubble("user", msg.text);
                 state.streamingBotText = "";
+              } else if (msg.type === "assistant_delta") {
+                if (state.lastTurnId !== msg.turn_id) {
+                  state.lastTurnId = msg.turn_id;
+                  state.streamingBotText = "";
+                }
+                state.streamingBotText += msg.text;
+                $("captionBotText").textContent = state.streamingBotText.trim();
+              } else if (msg.type === "audio_start") {
+                state.suppressAudioUntilNextTurn = false;
+                state.playbackRate = Number(msg.sample_rate || 24000);
+              } else if (msg.type === "assistant_done") {
+                $("captionBotText").textContent = msg.text;
+                appendChatBubble("assistant", msg.text);
+                state.streamingBotText = "";
+              } else if (msg.type === "memory_updated") {
+                if (msg.memory) {
+                  state.memory = msg.memory;
+                  renderMemory();
+                }
+                showToast("Memory updated on Drive");
+              } else if (msg.type === "error") {
+                showCallWarning(msg.message);
               }
-              state.streamingBotText += msg.text;
-              $("captionBotText").textContent = state.streamingBotText.trim();
-            } else if (msg.type === "audio_start") {
-              state.suppressAudioUntilNextTurn = false;
-              state.playbackRate = Number(msg.sample_rate || 24000);
-            } else if (msg.type === "assistant_done") {
-              $("captionBotText").textContent = msg.text;
-              appendChatBubble("assistant", msg.text);
-              state.streamingBotText = "";
-            } else if (msg.type === "memory_updated") {
-              if (msg.memory) {
-                state.memory = msg.memory;
-                renderMemory();
-              }
-              showToast("Memory updated on Drive");
-            } else if (msg.type === "error") {
-              showCallWarning(msg.message);
+            };
+          });
+
+        let lastErr = null;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            return await openOnce(10000);
+          } catch (err) {
+            lastErr = err;
+            if (err && err.closeCode === 4401) {
+              $("authOverlay").classList.remove("hidden");
+              throw new Error("Session authentication expired. Re-enter PIN or re-scan QR code.");
             }
-          };
-        });
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 750));
+            }
+          }
+        }
+
+        const healthy = await probeServerHealth(4000);
+        if (!healthy) {
+          throw new Error(
+            "Cannot reach Colab server — the tunnel disconnected or Cell 4 stopped. Check Colab Cell 4 for a fresh link."
+          );
+        }
+        throw new Error(
+          `Server is reachable, but WebSocket upgrade failed (code ${lastErr?.closeCode || "network"}). Refresh the page or try TUNNEL_PROVIDER="cloudflared" or "pinggy" in Colab Cell 4.`
+        );
       }
 
       function showCallWarning(text) {
@@ -1566,6 +1662,7 @@
       // Call Start / End Lifecycle
       // ------------------------------------------------------------------
       async function startCall() {
+        stopVoicePreview();
         ensureAudioContext();
         state.suppressAudioUntilNextTurn = false;
         showCallWarning("");
@@ -1735,6 +1832,17 @@
         }
       }
 
+      function stopVoicePreview() {
+        if (state.previewAudio) {
+          try { state.previewAudio.pause(); } catch (_) {}
+          state.previewAudio = null;
+        }
+        if (state.previewingVoiceId) {
+          state.previewingVoiceId = null;
+          renderVoices();
+        }
+      }
+
       async function togglePreviewVoice(voiceId, btn) {
         if (state.previewAudio) {
           state.previewAudio.pause();
@@ -1861,6 +1969,7 @@
         state.voices = data.voices || [];
         state.history = data.history || [];
         state.memory = data.memory || {};
+        state.wsToken = data.ws_token || "";
         state.dailyEnabled = Boolean(data.daily_enabled);
         state.dailyKeyPresent = Boolean(data.daily_key_present);
 
@@ -1938,7 +2047,12 @@
         if (!text) return;
         input.value = "";
         ensureAudioContext();
-        await connectWebSocket();
+        try {
+          await connectWebSocket();
+        } catch (err) {
+          showCallWarning(err.message || "WebSocket connection failed.");
+          return;
+        }
         appendChatBubble("user", text);
         $("captionUserText").textContent = text;
         state.suppressAudioUntilNextTurn = false;

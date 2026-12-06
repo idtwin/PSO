@@ -289,6 +289,7 @@ def test_auth_rest_and_websocket_pipeline(tmp_path: Path) -> None:
         assert boot.status_code == 200
         boot_data = boot.json()
         assert boot_data["settings"]["persona_name"] == "Luna"
+        assert boot_data["ws_token"] == cfg.session_token
         assert len(boot_data["voices"]) == 1
 
         # Update settings + preview voice
@@ -512,3 +513,73 @@ def test_tunnel_auto_failover_on_error_1033_health_failure(monkeypatch: pytest.M
     assert closed == ["cloudflared"]
     assert handle.provider == "localhost.run"
     assert handle.public_url == "https://healthy.lhr.life"
+
+
+def test_ws_token_authenticates_without_cookies(tmp_path: Path) -> None:
+    cfg = _make_test_config(tmp_path)
+    app = create_app(
+        config=cfg,
+        store=MemoryStore(cfg.data_dir),
+        llm=FakeLLM(cfg),
+        stt=FakeSTT(),  # type: ignore[arg-type]
+        tts=FakeTTS(cfg.starter_voices_dir, cfg.custom_voices_dir, cfg.voice_previews_dir),
+    )
+    with TestClient(app) as client:
+        # Fresh TestClient has no cookies; explicit ?token=<ws_token> unlocks /ws.
+        with client.websocket_connect(f"/ws?token={cfg.session_token}") as ws:
+            init_ev = ws.receive_json()
+            assert init_ev["type"] == "state"
+            assert init_ev["state"] == "idle"
+
+
+def test_tts_conds_cache_lru_eviction(tmp_path: Path) -> None:
+    cfg = _make_test_config(tmp_path)
+    engine = TTSEngine(cfg.starter_voices_dir, cfg.custom_voices_dir, cfg.voice_previews_dir)
+    engine._max_conds_cache = 2
+
+    class _FakeModel:
+        def __init__(self) -> None:
+            self.conds: Any = None
+            self.calls: list[str] = []
+
+        def prepare_conditionals(self, wav_path: str) -> None:
+            self.calls.append(wav_path)
+            self.conds = {"wav": wav_path}
+
+    model = _FakeModel()
+    wav1 = tmp_path / "v1.wav"
+    wav2 = tmp_path / "v2.wav"
+    wav3 = tmp_path / "v3.wav"
+    for p in (wav1, wav2, wav3):
+        p.write_bytes(_make_wav_bytes(tmp_path, p.name, duration_s=4.0))
+
+    assert engine._apply_voice_conditionals(model, wav1) is True
+    assert engine._apply_voice_conditionals(model, wav2) is True
+    # Touch wav1 again to make wav2 the least recently used entry
+    assert engine._apply_voice_conditionals(model, wav1) is True
+    # Adding wav3 should evict wav2 and retain wav1 + wav3
+    assert engine._apply_voice_conditionals(model, wav3) is True
+
+    cached_paths = {key[0] for key in engine._conds_cache}
+    assert cached_paths == {str(wav1), str(wav3)}
+    assert len(model.calls) == 3
+
+
+def test_tunnel_handle_is_alive() -> None:
+    default_handle = tunnel_mod.TunnelHandle(
+        provider="ngrok",
+        public_url="https://demo.ngrok.io",
+        _closer=lambda: None,
+    )
+    assert default_handle.is_alive() is True
+
+    alive_flag = True
+    proc_handle = tunnel_mod.TunnelHandle(
+        provider="localhost.run",
+        public_url="https://demo.lhr.life",
+        _closer=lambda: None,
+        _is_alive=lambda: alive_flag,
+    )
+    assert proc_handle.is_alive() is True
+    alive_flag = False
+    assert proc_handle.is_alive() is False

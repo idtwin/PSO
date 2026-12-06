@@ -19,6 +19,7 @@ import inspect
 import io
 import json
 import re
+import sys
 import threading
 from math import gcd
 from pathlib import Path
@@ -112,6 +113,16 @@ def _no_grad_ctx() -> Any:
         return contextlib.nullcontext()
 
 
+def _release_cuda_cache() -> None:
+    """Release unreferenced CUDA cached blocks to minimize VRAM fragmentation on T4."""
+    try:
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 class VoiceValidationError(ValueError):
     """Raised when an uploaded voice clone sample fails format/duration/audio checks."""
 
@@ -134,6 +145,7 @@ class TTSEngine:
         self._model: Any = None
         self._lock = threading.Lock()
         self._conds_cache: dict[tuple[str, int], Any] = {}
+        self._max_conds_cache: int = 2
         self._active_conds_key: tuple[str, int] | None = None
         self._prepare_params: set[str] = set()
         self._generate_params: set[str] = set()
@@ -177,6 +189,9 @@ class TTSEngine:
 
         cached_conds = self._conds_cache.get(cache_key)
         if cached_conds is not None and hasattr(model, "conds"):
+            # Refresh LRU insertion order
+            self._conds_cache.pop(cache_key, None)
+            self._conds_cache[cache_key] = cached_conds
             model.conds = cached_conds
             self._active_conds_key = cache_key
             return True
@@ -193,6 +208,10 @@ class TTSEngine:
             model.prepare_conditionals(str(wav_path), **kwargs)
         conds = getattr(model, "conds", None)
         if conds is not None:
+            while len(self._conds_cache) >= self._max_conds_cache:
+                oldest_key = next(iter(self._conds_cache))
+                self._conds_cache.pop(oldest_key, None)
+                _release_cuda_cache()
             self._conds_cache[cache_key] = conds
             self._active_conds_key = cache_key
             return True
@@ -218,41 +237,46 @@ class TTSEngine:
             raise FileNotFoundError(f"Reference WAV missing for voice '{voice_id}': {wav_path}")
 
         model = self.load()
-        with self._lock:
+        wav_tensor: Any = None
+        try:
+            with self._lock:
+                if cancel_event is not None and cancel_event.is_set():
+                    return b"", TTS_SAMPLE_RATE
+
+                conds_ready = self._apply_voice_conditionals(model, wav_path)
+
+                gen_kwargs: dict[str, Any] = {}
+                if "temperature" in self._generate_params:
+                    gen_kwargs["temperature"] = 0.8
+                if "repetition_penalty" in self._generate_params:
+                    gen_kwargs["repetition_penalty"] = 1.2
+                if "top_p" in self._generate_params:
+                    gen_kwargs["top_p"] = 0.95
+                if "audio_prompt_path" in self._generate_params:
+                    gen_kwargs["audio_prompt_path"] = None if conds_ready else str(wav_path)
+
+                with _no_grad_ctx():
+                    wav_tensor = model.generate(clean_text, **gen_kwargs)
+
             if cancel_event is not None and cancel_event.is_set():
                 return b"", TTS_SAMPLE_RATE
 
-            conds_ready = self._apply_voice_conditionals(model, wav_path)
+            # Convert torch.Tensor or numpy array into float32 mono [-1, 1]
+            if hasattr(wav_tensor, "detach"):
+                audio = wav_tensor.detach().cpu().float().numpy()
+            else:
+                audio = np.asarray(wav_tensor, dtype=np.float32)
+        finally:
+            del wav_tensor
+            _release_cuda_cache()
 
-            gen_kwargs: dict[str, Any] = {}
-            if "temperature" in self._generate_params:
-                gen_kwargs["temperature"] = 0.8
-            if "repetition_penalty" in self._generate_params:
-                gen_kwargs["repetition_penalty"] = 1.2
-            if "top_p" in self._generate_params:
-                gen_kwargs["top_p"] = 0.95
-            if "audio_prompt_path" in self._generate_params:
-                gen_kwargs["audio_prompt_path"] = None if conds_ready else str(wav_path)
-
-            with _no_grad_ctx():
-                wav_tensor = model.generate(clean_text, **gen_kwargs)
-
-        if cancel_event is not None and cancel_event.is_set():
-            return b"", TTS_SAMPLE_RATE
-
-        # Convert torch.Tensor or numpy array into float32 mono [-1, 1]
-        if hasattr(wav_tensor, "detach"):
-            audio = wav_tensor.detach().cpu().float().numpy()
-        else:
-            audio = np.asarray(wav_tensor, dtype=np.float32)
+        sr = int(getattr(model, "sr", TTS_SAMPLE_RATE))
 
         audio = np.squeeze(audio)
         if audio.ndim > 1:
             audio = np.mean(audio, axis=0)
         if audio.size == 0:
-            return b"", int(getattr(model, "sr", TTS_SAMPLE_RATE))
-
-        sr = int(getattr(model, "sr", TTS_SAMPLE_RATE))
+            return b"", sr
 
         # Apply tiny 8ms fade-in/out to prevent clicks between streamed sentences.
         fade_samples = min(int(sr * 0.008), audio.size // 4)
@@ -358,7 +382,9 @@ class TTSEngine:
         if not pcm_bytes:
             raise RuntimeError("TTS generated empty preview audio.")
         audio = np.frombuffer(pcm_bytes, dtype="<i2")
-        sf.write(preview_path, audio, sr, subtype="PCM_16")
+        tmp_path = preview_path.with_suffix(".tmp.wav")
+        sf.write(tmp_path, audio, sr, subtype="PCM_16")
+        tmp_path.replace(preview_path)
         return preview_path
 
     @staticmethod

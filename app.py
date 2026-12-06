@@ -622,6 +622,7 @@ def create_app(
             "memory": memory,
             "warning": _provider_warning(settings),
             "data_dir": str(runtime.config.data_dir),
+            "ws_token": runtime.config.session_token,
         }
 
     @app.post("/api/settings", dependencies=[Depends(require_auth)])
