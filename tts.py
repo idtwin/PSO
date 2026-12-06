@@ -18,9 +18,14 @@ import functools
 import inspect
 import io
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
+from collections.abc import Callable
 from math import gcd
 from pathlib import Path
 from typing import Any
@@ -30,10 +35,18 @@ import soundfile as sf
 from scipy.signal import resample_poly
 
 from config import (
+    BASE_DIR,
     TTS_SAMPLE_RATE,
     VOICE_MAX_BYTES,
     VOICE_MAX_SECONDS,
     VOICE_MIN_SECONDS,
+)
+
+QWEN_VOICE_DESIGN_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+QWEN_VENV_DIR = Path(tempfile.gettempdir()) / "pso_qwen_tts_venv"
+DEFAULT_DESIGN_SAMPLE_TEXT = (
+    "Hey there, I'm so glad you called tonight. Take a slow breath, get comfortable, "
+    "and tell me everything that's on your mind."
 )
 
 
@@ -127,6 +140,114 @@ class VoiceValidationError(ValueError):
     """Raised when an uploaded voice clone sample fails format/duration/audio checks."""
 
 
+def _qwen_venv_python(venv_dir: Path = QWEN_VENV_DIR) -> Path:
+    if sys.platform.startswith("win"):
+        return venv_dir / "Scripts" / "python.exe"
+    return venv_dir / "bin" / "python"
+
+
+def _ensure_qwen_voice_design_python(progress_cb: Callable[[str], None] | None = None) -> str:
+    """Create or reuse an isolated venv with `qwen-tts` so Chatterbox dependencies stay untouched."""
+    venv_py = _qwen_venv_python()
+    if venv_py.exists():
+        chk = subprocess.run(
+            [str(venv_py), "-c", "import qwen_tts"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if chk.returncode == 0:
+            return str(venv_py)
+
+    if progress_cb is not None:
+        progress_cb("Installing Qwen3-TTS into isolated environment (first time takes ~1 min)...")
+
+    if sys.platform.startswith("linux") and not shutil.which("sox"):
+        euid_fn = getattr(os, "geteuid", None)
+        if callable(euid_fn) and euid_fn() == 0:
+            subprocess.run(["apt-get", "update", "-qq"], check=False)
+            subprocess.run(["apt-get", "install", "-y", "-qq", "sox", "libsox-fmt-all"], check=False)
+
+    if not venv_py.exists():
+        res = subprocess.run(
+            [sys.executable, "-m", "venv", "--system-site-packages", str(QWEN_VENV_DIR)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            tail = "\n".join((res.stderr or res.stdout or "").splitlines()[-8:])
+            raise RuntimeError(f"Failed to create Qwen3-TTS venv: {tail}")
+
+    pip_res = subprocess.run(
+        [str(venv_py), "-m", "pip", "install", "-q", "qwen-tts"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if pip_res.returncode != 0:
+        tail = "\n".join((pip_res.stderr or pip_res.stdout or "").splitlines()[-10:])
+        raise RuntimeError(f"Failed to install qwen-tts in isolated venv: {tail}")
+
+    chk = subprocess.run(
+        [str(venv_py), "-c", "import qwen_tts"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if chk.returncode != 0:
+        tail = "\n".join((chk.stderr or chk.stdout or "").splitlines()[-8:])
+        raise RuntimeError(f"qwen-tts import failed after install: {tail}")
+
+    return str(venv_py)
+
+
+def _run_qwen_voice_design_subprocess(
+    python_bin: str,
+    instruct: str,
+    sample_text: str,
+    output_wav: Path,
+    language: str = "English",
+    hf_token: str = "",
+    timeout_s: float = 420.0,
+) -> None:
+    """Invoke `scripts/design_voice_qwen.py` in an isolated process so all VRAM frees on exit."""
+    script_path = BASE_DIR / "scripts" / "design_voice_qwen.py"
+    if not script_path.exists():
+        raise FileNotFoundError(f"Qwen3-TTS worker script missing: {script_path}")
+
+    env = os.environ.copy()
+    if hf_token.strip():
+        env["HF_TOKEN"] = hf_token.strip()
+        env["HUGGING_FACE_HUB_TOKEN"] = hf_token.strip()
+
+    res = subprocess.run(
+        [
+            python_bin,
+            str(script_path),
+            "--instruct",
+            instruct,
+            "--text",
+            sample_text,
+            "--language",
+            language,
+            "--output",
+            str(output_wav),
+            "--model",
+            QWEN_VOICE_DESIGN_MODEL,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        check=False,
+    )
+    if res.returncode != 0:
+        combined = "\n".join(filter(None, [res.stdout, res.stderr]))
+        tail = "\n".join(combined.splitlines()[-10:])
+        raise RuntimeError(f"Qwen3-TTS VoiceDesign failed: {tail or f'exit={res.returncode}'}")
+
+
 class TTSEngine:
     """Thread-safe Chatterbox Turbo synthesis engine + Voice Gallery manager."""
 
@@ -144,6 +265,7 @@ class TTSEngine:
 
         self._model: Any = None
         self._lock = threading.Lock()
+        self._design_lock = threading.Lock()
         self._conds_cache: dict[tuple[str, int], Any] = {}
         self._max_conds_cache: int = 2
         self._active_conds_key: tuple[str, int] | None = None
@@ -428,7 +550,13 @@ class TTSEngine:
                 f"Could not decode {ext.upper()} audio ({exc}). Upload a standard 16-bit WAV or MP3 file."
             ) from exc
 
-    def save_custom_voice(self, filename: str, raw_bytes: bytes, display_name: str) -> dict[str, Any]:
+    def save_custom_voice(
+        self,
+        filename: str,
+        raw_bytes: bytes,
+        display_name: str,
+        description: str | None = None,
+    ) -> dict[str, Any]:
         """Validate, normalize to 24kHz mono PCM16 WAV, and save a custom cloned voice."""
         audio, sr = self._decode_audio_upload(filename, raw_bytes)
         if sr <= 0 or audio.size == 0:
@@ -469,11 +597,17 @@ class TTSEngine:
         wav_path = self.custom_voices_dir / f"{voice_id}.wav"
         meta_path = self.custom_voices_dir / f"{voice_id}.json"
 
+        clean_description = (
+            description.strip()[:120]
+            if description and description.strip()
+            else f"Custom voice clone ({duration_s:.1f}s)"
+        )
+
         sf.write(wav_path, audio, TTS_SAMPLE_RATE, subtype="PCM_16")
         meta = {
             "id": voice_id,
             "name": clean_name,
-            "description": f"Custom voice clone ({duration_s:.1f}s)",
+            "description": clean_description,
             "preview_text": "Hey babe [chuckle], I missed hearing your voice. Tell me about your night.",
             "duration_s": round(duration_s, 2),
         }
@@ -489,6 +623,82 @@ class TTSEngine:
             **meta,
             "is_custom": True,
         }
+
+    def design_custom_voice(
+        self,
+        display_name: str,
+        voice_description: str,
+        sample_text: str = "",
+        language: str = "English",
+        hf_token: str = "",
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Generate a voice sample from a text description using Qwen3-TTS and save to Drive."""
+        clean_name = display_name.strip()[:40]
+        clean_desc = voice_description.strip()[:400]
+        if not clean_name:
+            raise VoiceValidationError("Please enter a voice name.")
+        if len(clean_desc) < 6:
+            raise VoiceValidationError(
+                "Please enter a short description of the voice (at least 6 characters)."
+            )
+
+        spoken_sample = sample_text.strip()[:260] or DEFAULT_DESIGN_SAMPLE_TEXT
+        clean_lang = language.strip() or "English"
+
+        def _report(msg: str) -> None:
+            if progress_cb is not None:
+                progress_cb(msg)
+
+        with self._design_lock:
+            _release_cuda_cache()
+            _report("Setting up Qwen3-TTS VoiceDesign environment (first time takes ~1 min)...")
+            python_bin = _ensure_qwen_voice_design_python(progress_cb=_report)
+
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                tmp_wav = Path(tmp.name)
+
+            try:
+                _report("Generating voice with Qwen3-TTS on GPU (first run downloads ~3.5 GB)...")
+                _run_qwen_voice_design_subprocess(
+                    python_bin=python_bin,
+                    instruct=clean_desc,
+                    sample_text=spoken_sample,
+                    output_wav=tmp_wav,
+                    language=clean_lang,
+                    hf_token=hf_token,
+                )
+
+                audio, sr = sf.read(tmp_wav, dtype="float32", always_2d=True)
+                mono = np.mean(audio, axis=1).astype(np.float32)
+                if sr <= 0 or mono.size == 0:
+                    raise RuntimeError("Qwen3-TTS generated an empty audio file.")
+
+                duration_s = float(mono.size) / float(sr)
+                if duration_s > 14.5:
+                    max_samples = int(12.0 * sr)
+                    mono = mono[:max_samples].copy()
+                    fade_len = min(int(0.02 * sr), mono.size)
+                    if fade_len > 0:
+                        mono[-fade_len:] *= np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+
+                buf = io.BytesIO()
+                sf.write(buf, mono, sr, format="WAV", subtype="PCM_16")
+                wav_bytes = buf.getvalue()
+            finally:
+                if tmp_wav.exists():
+                    try:
+                        tmp_wav.unlink()
+                    except OSError:
+                        pass
+
+        _report("Saving voice to Google Drive...")
+        return self.save_custom_voice(
+            "designed.wav",
+            wav_bytes,
+            display_name=clean_name,
+            description=f"AI-designed: {clean_desc[:90]}",
+        )
 
     def delete_custom_voice(self, voice_id: str) -> bool:
         """Delete a user-uploaded custom voice (starter voices cannot be deleted)."""

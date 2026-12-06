@@ -681,6 +681,25 @@
       font-size: 0.82rem;
       border-radius: var(--radius-sm);
     }
+    .preset-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .preset-chip {
+      padding: 6px 11px;
+      font-size: 0.8rem;
+      font-weight: 500;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--ink-2);
+    }
+    .preset-chip:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--ink);
+    }
 
     /* Memory editor */
     .memory-editor {
@@ -939,6 +958,32 @@
           <p class="section-desc">Preview any starter or custom voice (cached on Drive) and select it live.</p>
           <div id="voiceList" class="voice-list"></div>
         </div>
+
+        <form id="designVoiceForm" class="panel-section">
+          <h2>Design a Voice from Text</h2>
+          <p class="section-desc">Describe any accent, tone, or vibe — generated on your Colab GPU with Qwen3-TTS and saved permanently to Drive.</p>
+          <div class="preset-chips" aria-label="Quick voice presets">
+            <button type="button" class="preset-chip" data-name="Amara" data-desc="Warm, smooth African American woman in her late 20s, expressive, slightly husky late-night voice, relaxed natural conversational cadence">Warm African American</button>
+            <button type="button" class="preset-chip" data-name="Savannah" data-desc="Soft, charming Southern American woman in her late 20s, warm honeyed tone, playful unhurried cadence">Velvet Southern</button>
+            <button type="button" class="preset-chip" data-name="Jade" data-desc="Low, smoky, slightly raspy woman in her early 30s, intimate confident tone, close-mic conversational feel">Smoky Raspy</button>
+            <button type="button" class="preset-chip" data-name="Elena" data-desc="Warm, expressive Latina woman in her mid 20s with a subtle natural accent, playful affectionate energy, bright conversational rhythm">Playful Latina</button>
+          </div>
+          <div class="field">
+            <label for="designNameInput">Voice Name</label>
+            <input id="designNameInput" type="text" maxlength="40" placeholder="e.g., Amara" required />
+          </div>
+          <div class="field">
+            <label for="designDescInput">Voice Description</label>
+            <textarea id="designDescInput" rows="3" maxlength="400" placeholder="Describe accent, age, tone, warmth, pitch, and vibe..." required></textarea>
+          </div>
+          <div class="field">
+            <label for="designSampleInput">Sample Line (optional)</label>
+            <input id="designSampleInput" type="text" maxlength="260" placeholder="Optional sample sentence (leave blank for default 8s sample)" />
+          </div>
+          <div id="designStatus" class="banner warn hidden"></div>
+          <div id="designError" class="banner error hidden"></div>
+          <button type="submit" id="designSubmitBtn" class="btn primary">Generate &amp; Save Voice</button>
+        </form>
 
         <form id="cloneVoiceForm" class="panel-section">
           <h2>Clone a Custom Voice</h2>
@@ -2122,6 +2167,89 @@
       $("pttHoldBtn").addEventListener("pointerdown", startPttHold);
       $("pttHoldBtn").addEventListener("pointerup", endPttHold);
       $("pttHoldBtn").addEventListener("pointercancel", endPttHold);
+
+      // AI Text-to-Voice Designer (Qwen3-TTS)
+      document.querySelectorAll(".preset-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          $("designNameInput").value = chip.dataset.name || "";
+          $("designDescInput").value = chip.dataset.desc || "";
+          $("designError").classList.add("hidden");
+        });
+      });
+
+      $("designVoiceForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const errBox = $("designError");
+        const statusBox = $("designStatus");
+        errBox.classList.add("hidden");
+        statusBox.classList.add("hidden");
+
+        const name = $("designNameInput").value.trim();
+        const description = $("designDescInput").value.trim();
+        const sample_text = $("designSampleInput").value.trim();
+        if (!name || description.length < 6) {
+          errBox.textContent = "Please enter a name and a voice description (at least 6 characters).";
+          errBox.classList.remove("hidden");
+          return;
+        }
+
+        const btn = $("designSubmitBtn");
+        btn.disabled = true;
+        btn.textContent = "Generating...";
+        statusBox.textContent = "Starting Qwen3-TTS voice designer...";
+        statusBox.classList.remove("hidden");
+
+        try {
+          const startRes = await apiFetch("/api/voices/design", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name, description, sample_text, language: "English" }),
+          });
+          const startData = await startRes.json().catch(() => ({}));
+          if (!startRes.ok) {
+            throw new Error(startData.detail || "Could not start voice design.");
+          }
+
+          const jobId = startData.job_id;
+          let jobData = startData;
+          while (jobData.status === "running") {
+            if (jobData.stage) {
+              statusBox.textContent = jobData.stage;
+            }
+            await new Promise((r) => setTimeout(r, 2000));
+            const pollRes = await apiFetch(`/api/voices/design/${encodeURIComponent(jobId)}`);
+            jobData = await pollRes.json().catch(() => ({}));
+            if (!pollRes.ok) {
+              throw new Error(jobData.detail || "Lost track of voice design job.");
+            }
+          }
+
+          if (jobData.status !== "done" || !jobData.voice) {
+            throw new Error(jobData.error || "Voice generation failed.");
+          }
+
+          $("designVoiceForm").reset();
+          statusBox.classList.add("hidden");
+          if (Array.isArray(jobData.voices)) {
+            state.voices = jobData.voices;
+          } else {
+            const listRes = await apiFetch("/api/voices");
+            if (listRes.ok) {
+              state.voices = (await listRes.json()).voices;
+            }
+          }
+          await updateSettings({ voice_id: jobData.voice.id });
+          showToast(`Designed & selected "${jobData.voice.name}" — tap Preview to listen!`);
+          $("voiceList").scrollIntoView({ behavior: "smooth", block: "start" });
+        } catch (err) {
+          statusBox.classList.add("hidden");
+          errBox.textContent = err.message || "Voice design failed.";
+          errBox.classList.remove("hidden");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Generate & Save Voice";
+        }
+      });
 
       // Voice Cloning Upload Form
       $("cloneVoiceForm").addEventListener("submit", async (e) => {

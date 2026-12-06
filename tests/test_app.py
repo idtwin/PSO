@@ -31,6 +31,7 @@ import llm as llm_mod
 from llm import LLMClient, SentenceSplitter, normalize_spoken_text
 from memory_store import MemoryStore
 from persona import build_system_prompt
+import tts as tts_mod
 from tts import TTSEngine, VoiceValidationError, _patch_chatterbox_numpy2_float32
 import tunnel as tunnel_mod
 
@@ -766,3 +767,125 @@ def test_ensure_ollama_gpu_ready_applies_template_alias(
         "ollama",
         "pso-rp-deadbeef",
     )
+
+
+def test_design_custom_voice_validation_and_trimming(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = _make_test_config(tmp_path)
+    engine = TTSEngine(cfg.starter_voices_dir, cfg.custom_voices_dir, cfg.voice_previews_dir)
+
+    with pytest.raises(VoiceValidationError, match="voice name"):
+        engine.design_custom_voice("  ", "Warm expressive female voice")
+
+    with pytest.raises(VoiceValidationError, match="at least 6 characters"):
+        engine.design_custom_voice("Amara", "short")
+
+    stages: list[str] = []
+
+    def fake_ensure(progress_cb: Any = None) -> str:
+        return sys.executable
+
+    def fake_run(
+        python_bin: str,
+        instruct: str,
+        sample_text: str,
+        output_wav: Path,
+        language: str = "English",
+        hf_token: str = "",
+        timeout_s: float = 420.0,
+    ) -> None:
+        wav_bytes = _make_wav_bytes(tmp_path, "qwen_long.wav", duration_s=16.5, amp=0.3)
+        output_wav.write_bytes(wav_bytes)
+
+    monkeypatch.setattr(tts_mod, "_ensure_qwen_voice_design_python", fake_ensure)
+    monkeypatch.setattr(tts_mod, "_run_qwen_voice_design_subprocess", fake_run)
+
+    created = engine.design_custom_voice(
+        display_name="Amara",
+        voice_description="Warm, smooth African American woman in her late 20s",
+        progress_cb=stages.append,
+    )
+    assert created["id"] == "custom-amara"
+    assert created["is_custom"] is True
+    assert created["duration_s"] <= 12.1
+    assert "AI-designed:" in created["description"]
+    assert any("Generating" in s for s in stages)
+    assert any(v["id"] == "custom-amara" for v in engine.list_voices())
+
+
+def test_api_design_voice_async_job_flow(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = _make_test_config(tmp_path)
+    fake_tts = FakeTTS(cfg.starter_voices_dir, cfg.custom_voices_dir, cfg.voice_previews_dir)
+
+    def fake_ensure(progress_cb: Any = None) -> str:
+        return sys.executable
+
+    def fake_run(
+        python_bin: str,
+        instruct: str,
+        sample_text: str,
+        output_wav: Path,
+        language: str = "English",
+        hf_token: str = "",
+        timeout_s: float = 420.0,
+    ) -> None:
+        output_wav.write_bytes(_make_wav_bytes(tmp_path, "qwen_6s.wav", duration_s=6.0, amp=0.3))
+
+    monkeypatch.setattr(tts_mod, "_ensure_qwen_voice_design_python", fake_ensure)
+    monkeypatch.setattr(tts_mod, "_run_qwen_voice_design_subprocess", fake_run)
+
+    app = create_app(
+        config=cfg,
+        store=MemoryStore(cfg.data_dir),
+        llm=FakeLLM(cfg),
+        stt=FakeSTT(),  # type: ignore[arg-type]
+        tts=fake_tts,
+    )
+
+    with TestClient(app) as client:
+        # Requires auth
+        unauth = client.post(
+            "/api/voices/design",
+            json={"name": "Amara", "description": "Warm expressive female voice"},
+        )
+        assert unauth.status_code == 401
+
+        # Unlock via PIN
+        assert client.post("/api/auth", json={"pin": cfg.app_pin}).status_code == 200
+
+        # Reject invalid payload immediately
+        bad = client.post("/api/voices/design", json={"name": "", "description": "abc"})
+        assert bad.status_code == 400
+
+        # Submit valid async job -> 202
+        start = client.post(
+            "/api/voices/design",
+            json={
+                "name": "Amara",
+                "description": "Warm, smooth African American woman in her late 20s",
+            },
+        )
+        assert start.status_code == 202
+        job_id = start.json()["job_id"]
+
+        # Poll until done
+        final_job: dict[str, Any] = {}
+        for _ in range(30):
+            poll = client.get(f"/api/voices/design/{job_id}")
+            assert poll.status_code == 200
+            final_job = poll.json()
+            if final_job["status"] != "running":
+                break
+            time.sleep(0.05)
+
+        assert final_job["status"] == "done"
+        assert final_job["voice"]["id"] == "custom-amara"
+
+        voices_resp = client.get("/api/voices")
+        assert voices_resp.status_code == 200
+        assert any(v["id"] == "custom-amara" for v in voices_resp.json()["voices"])

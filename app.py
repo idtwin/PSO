@@ -107,11 +107,20 @@ class AppRuntime:
     daily_bot: DailyBotSession | None = None
     daily_room_name: str = ""
     daily_ws_session: "ConversationSession | None" = None
+    voice_design_jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    voice_design_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
 
 class AuthPayload(BaseModel):
     pin: str = ""
     token: str = ""
+
+
+class VoiceDesignPayload(BaseModel):
+    name: str
+    description: str
+    sample_text: str = ""
+    language: str = "English"
 
 
 class SettingsUpdatePayload(BaseModel):
@@ -601,6 +610,13 @@ def create_app(
         yield
         for sess in list(runtime.active_sessions):
             await sess.close()
+        for t in list(runtime.voice_design_tasks):
+            if not t.done():
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
         if hasattr(runtime.llm, "close"):
             await runtime.llm.close()
         if runtime.daily_bot is not None:
@@ -733,6 +749,76 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Failed to process voice clip: {exc}") from exc
         return {"voice": created}
+
+    @app.post("/api/voices/design", status_code=202, dependencies=[Depends(require_auth)])
+    async def design_voice(payload: VoiceDesignPayload) -> dict[str, Any]:
+        clean_name = payload.name.strip()[:40]
+        clean_desc = payload.description.strip()[:400]
+        if not clean_name:
+            raise HTTPException(status_code=400, detail="Please enter a voice name.")
+        if len(clean_desc) < 6:
+            raise HTTPException(
+                status_code=400,
+                detail="Please describe the voice (at least 6 characters).",
+            )
+
+        finished_ids = [
+            jid for jid, item in runtime.voice_design_jobs.items() if item.get("status") != "running"
+        ]
+        if len(finished_ids) > 20:
+            for jid in finished_ids[:-19]:
+                runtime.voice_design_jobs.pop(jid, None)
+
+        job_id = uuid.uuid4().hex[:12]
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "status": "running",
+            "stage": "Starting voice design...",
+            "voice": None,
+            "voices": None,
+            "error": "",
+        }
+        runtime.voice_design_jobs[job_id] = job
+
+        def _update_stage(stage: str) -> None:
+            job["stage"] = stage
+
+        async def _worker() -> None:
+            try:
+                created = await asyncio.to_thread(
+                    runtime.tts.design_custom_voice,
+                    clean_name,
+                    clean_desc,
+                    payload.sample_text,
+                    payload.language,
+                    runtime.config.hf_token,
+                    _update_stage,
+                )
+                job["voice"] = created
+                job["voices"] = runtime.tts.list_voices()
+                job["stage"] = "Done"
+                job["status"] = "done"
+            except Exception as exc:
+                logger.exception("Voice design job %s failed: %s", job_id, exc)
+                job["error"] = str(exc)
+                job["status"] = "error"
+
+        task = asyncio.create_task(_worker())
+        runtime.voice_design_tasks.add(task)
+        task.add_done_callback(lambda t: runtime.voice_design_tasks.discard(t))
+
+        return {
+            "job_id": job_id,
+            "status": job["status"],
+            "stage": job["stage"],
+        }
+
+    @app.get("/api/voices/design/{job_id}", dependencies=[Depends(require_auth)])
+    async def get_design_voice_status(job_id: str) -> dict[str, Any]:
+        job = runtime.voice_design_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Voice design job not found.")
+        return job
 
     @app.delete("/api/voices/{voice_id}", dependencies=[Depends(require_auth)])
     async def delete_voice(voice_id: str) -> dict[str, Any]:
