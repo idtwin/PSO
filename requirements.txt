@@ -10,6 +10,8 @@ openai>=1.55.0
 
 # Speech-to-Text (Whisper on T4 GPU)
 faster-whisper>=1.1.0
+nvidia-cublas-cu12; sys_platform == "linux"
+nvidia-cudnn-cu12; sys_platform == "linux"
 
 # Audio I/O, resampling, and validation
 soundfile>=0.12.1
