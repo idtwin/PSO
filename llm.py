@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import urlparse
 
@@ -295,18 +296,30 @@ def _ollama_is_reachable(root_url: str, timeout_s: float = 1.5) -> bool:
         return False
 
 
-def _ollama_warmup_request(root_url: str, model: str, timeout_s: float = 90.0) -> None:
+OLLAMA_LOG_PATH = Path(tempfile.gettempdir()) / "ollama.log"
+
+
+def _tail_ollama_log(max_lines: int = 15) -> str:
+    try:
+        if not OLLAMA_LOG_PATH.exists():
+            return ""
+        lines = OLLAMA_LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-max_lines:])
+    except Exception:
+        return ""
+
+
+def _ollama_warmup_request(root_url: str, model: str, timeout_s: float = 45.0) -> None:
     payload = json.dumps(
         {
             "model": model,
-            "messages": [{"role": "user", "content": "hi"}],
+            "prompt": "",
             "stream": False,
             "keep_alive": -1,
-            "options": {"num_predict": 1},
         }
     ).encode("utf-8")
     req = urllib.request.Request(
-        f"{root_url.rstrip('/')}/api/chat",
+        f"{root_url.rstrip('/')}/api/generate",
         data=payload,
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -348,23 +361,33 @@ def _release_torch_cuda_cache() -> None:
 
 
 def _restart_ollama_with_nvidia_libs(root_url: str, vram_gb: float = 0.0) -> bool:
-    """Restart local Ollama daemon on Linux/Colab with NVIDIA driver paths on LD_LIBRARY_PATH."""
+    """Restart local Ollama daemon on Linux/Colab with clean NVIDIA driver env and log output."""
     if not sys.platform.startswith("linux") or not shutil.which("ollama"):
         return False
 
     env = os.environ.copy()
-    nvidia_paths = ["/usr/lib64-nvidia", "/usr/local/cuda/lib64"]
     existing_ld = env.get("LD_LIBRARY_PATH", "").strip()
-    existing_parts = [p for p in existing_ld.split(":") if p]
-    merged_ld = [p for p in nvidia_paths if p not in existing_parts] + existing_parts
-    env["LD_LIBRARY_PATH"] = ":".join(merged_ld)
+    parts = [
+        p for p in existing_ld.split(":")
+        if p and p.rstrip("/") != "/usr/local/cuda/lib64"
+    ]
+    if Path("/usr/lib64-nvidia").exists() and "/usr/lib64-nvidia" not in parts:
+        parts.insert(0, "/usr/lib64-nvidia")
+    if parts:
+        env["LD_LIBRARY_PATH"] = ":".join(parts)
+    else:
+        env.pop("LD_LIBRARY_PATH", None)
 
     parsed = urlparse(root_url)
     env.setdefault("OLLAMA_HOST", parsed.netloc or "127.0.0.1:11434")
-    env["OLLAMA_FLASH_ATTENTION"] = "1"
-    env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
     env["OLLAMA_KEEP_ALIVE"] = "-1"
     env.setdefault("OLLAMA_CONTEXT_LENGTH", "8192" if vram_gb >= 20.0 else "4096")
+    if 0.0 < vram_gb < 18.0:
+        env["OLLAMA_FLASH_ATTENTION"] = "1"
+        env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
+    else:
+        env.pop("OLLAMA_FLASH_ATTENTION", None)
+        env.pop("OLLAMA_KV_CACHE_TYPE", None)
 
     subprocess.run(["pkill", "-x", "ollama"], check=False)
     for _ in range(12):
@@ -372,12 +395,13 @@ def _restart_ollama_with_nvidia_libs(root_url: str, vram_gb: float = 0.0) -> boo
             break
         time.sleep(0.25)
 
-    subprocess.Popen(
-        ["ollama", "serve"],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    with open(OLLAMA_LOG_PATH, "ab") as log_f:
+        subprocess.Popen(
+            ["ollama", "serve"],
+            env=env,
+            stdout=log_f,
+            stderr=log_f,
+        )
     for _ in range(40):
         if _ollama_is_reachable(root_url, timeout_s=0.5):
             return True
@@ -486,8 +510,64 @@ class LLMClient:
             except Exception as exc:
                 print(f"[ollama] Could not apply {family} template alias ({exc})", flush=True)
 
+        cuda_available, vram_gb = await asyncio.to_thread(_cuda_info)
+        restarted = False
         t0 = time.perf_counter()
-        await asyncio.to_thread(_ollama_warmup_request, root, active_model)
+
+        try:
+            await asyncio.to_thread(_ollama_warmup_request, root, active_model, 45.0)
+        except Exception as warm_exc:
+            if sys.platform.startswith("linux") and cuda_available:
+                print(
+                    f"[ollama] Warmup failed/timed out ({warm_exc}); restarting ollama with clean driver env "
+                    f"(log: {OLLAMA_LOG_PATH})...",
+                    flush=True,
+                )
+                restarted = await asyncio.to_thread(_restart_ollama_with_nvidia_libs, root, vram_gb)
+                if restarted:
+                    _release_torch_cuda_cache()
+                    try:
+                        await asyncio.to_thread(_ollama_warmup_request, root, active_model, 60.0)
+                    except Exception as retry_exc:
+                        tail = _tail_ollama_log()
+                        print(f"[ollama] Warmup failed after restart ({retry_exc}).", flush=True)
+                        if tail:
+                            print(f"[ollama] Recent log:\n{tail}", flush=True)
+                        return {
+                            "status": "error",
+                            "model": target_model,
+                            "active_model": active_model,
+                            "template_fixed": template_fixed,
+                            "restarted": restarted,
+                            "error": str(retry_exc),
+                        }
+                else:
+                    tail = _tail_ollama_log()
+                    print("[ollama] Could not restart ollama daemon during warmup recovery.", flush=True)
+                    if tail:
+                        print(f"[ollama] Recent log:\n{tail}", flush=True)
+                    return {
+                        "status": "error",
+                        "model": target_model,
+                        "active_model": active_model,
+                        "template_fixed": template_fixed,
+                        "restarted": restarted,
+                        "error": str(warm_exc),
+                    }
+            else:
+                tail = _tail_ollama_log()
+                print(f"[ollama] Warmup skipped ({warm_exc}).", flush=True)
+                if tail:
+                    print(f"[ollama] Recent log:\n{tail}", flush=True)
+                return {
+                    "status": "error",
+                    "model": target_model,
+                    "active_model": active_model,
+                    "template_fixed": template_fixed,
+                    "restarted": restarted,
+                    "error": str(warm_exc),
+                }
+
         ps_models = await asyncio.to_thread(_ollama_ps_models, root)
 
         def _extract_stats(entries: list[dict[str, Any]]) -> tuple[int, int]:
@@ -504,10 +584,14 @@ class LLMClient:
             return int(chosen.get("size") or 0), int(chosen.get("size_vram") or 0)
 
         size, size_vram = _extract_stats(ps_models)
-        cuda_available, vram_gb = await asyncio.to_thread(_cuda_info)
-        restarted = False
 
-        if sys.platform.startswith("linux") and cuda_available and size > 0 and size_vram == 0:
+        if (
+            not restarted
+            and sys.platform.startswith("linux")
+            and cuda_available
+            and size > 0
+            and size_vram == 0
+        ):
             print(
                 "[ollama] WARNING: Model loaded 100% on CPU despite CUDA GPU! "
                 "Restarting ollama with LD_LIBRARY_PATH=/usr/lib64-nvidia...",
@@ -516,7 +600,21 @@ class LLMClient:
             restarted = await asyncio.to_thread(_restart_ollama_with_nvidia_libs, root, vram_gb)
             if restarted:
                 _release_torch_cuda_cache()
-                await asyncio.to_thread(_ollama_warmup_request, root, active_model)
+                try:
+                    await asyncio.to_thread(_ollama_warmup_request, root, active_model, 60.0)
+                except Exception as exc:
+                    tail = _tail_ollama_log()
+                    print(f"[ollama] Re-warmup failed after CPU-fallback restart ({exc}).", flush=True)
+                    if tail:
+                        print(f"[ollama] Recent log:\n{tail}", flush=True)
+                    return {
+                        "status": "error",
+                        "model": target_model,
+                        "active_model": active_model,
+                        "template_fixed": template_fixed,
+                        "restarted": restarted,
+                        "error": str(exc),
+                    }
                 ps_models = await asyncio.to_thread(_ollama_ps_models, root)
                 size, size_vram = _extract_stats(ps_models)
 

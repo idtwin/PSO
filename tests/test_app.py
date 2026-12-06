@@ -961,3 +961,45 @@ def test_trim_silences_for_cloning_strips_dead_air_and_caps_at_9_5s() -> None:
 
     assert 6.0 <= trimmed_dur <= 6.8
     assert float(np.sqrt(np.mean(trimmed * trimmed))) > 0.12
+
+
+def test_ensure_ollama_gpu_ready_recovers_from_warmup_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = _make_test_config(tmp_path)
+    client = LLMClient(cfg)
+
+    warm_attempts = 0
+
+    def fake_warm(root_url: str, model: str, timeout_s: float = 45.0) -> None:
+        nonlocal warm_attempts
+        warm_attempts += 1
+        if warm_attempts == 1:
+            raise TimeoutError("timed out")
+
+    monkeypatch.setattr(llm_mod, "_ollama_is_reachable", lambda root, timeout_s=1.5: True)
+    monkeypatch.setattr(
+        llm_mod,
+        "_ollama_show_model",
+        lambda root, model, timeout_s=5.0: {"template": llm_mod.LLAMA3_TEMPLATE},
+    )
+    monkeypatch.setattr(llm_mod, "_cuda_info", lambda: (True, 24.0))
+    monkeypatch.setattr(llm_mod, "_ollama_warmup_request", fake_warm)
+    monkeypatch.setattr(
+        llm_mod,
+        "_ollama_ps_models",
+        lambda root, timeout_s=3.0: [{"name": "test-model", "size": 5_000_000_000, "size_vram": 5_000_000_000}],
+    )
+    monkeypatch.setattr(llm_mod, "_restart_ollama_with_nvidia_libs", lambda root, vram_gb=0.0: True)
+
+    async def _run() -> dict[str, Any]:
+        with monkeypatch.context() as mp:
+            mp.setattr(llm_mod.sys, "platform", "linux")
+            return await client.ensure_ollama_gpu_ready("test-model")
+
+    result = asyncio.run(_run())
+    assert result["status"] == "ready"
+    assert result["restarted"] is True
+    assert result["gpu_pct"] == 100.0
+    assert warm_attempts == 2
