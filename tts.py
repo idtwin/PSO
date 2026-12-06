@@ -13,7 +13,7 @@ Highlights:
 from __future__ import annotations
 
 import asyncio
-import copy
+import contextlib
 import functools
 import inspect
 import io
@@ -103,6 +103,15 @@ def _patch_chatterbox_numpy2_float32(tts_turbo_mod: Any = None, model: Any = Non
             model.norm_loudness = _wrap_float32_fn(model.norm_loudness)
 
 
+def _no_grad_ctx() -> Any:
+    try:
+        import torch
+
+        return torch.no_grad()
+    except ImportError:
+        return contextlib.nullcontext()
+
+
 class VoiceValidationError(ValueError):
     """Raised when an uploaded voice clone sample fails format/duration/audio checks."""
 
@@ -168,7 +177,7 @@ class TTSEngine:
 
         cached_conds = self._conds_cache.get(cache_key)
         if cached_conds is not None and hasattr(model, "conds"):
-            model.conds = copy.deepcopy(cached_conds)
+            model.conds = cached_conds
             self._active_conds_key = cache_key
             return True
 
@@ -180,10 +189,11 @@ class TTSEngine:
             kwargs["exaggeration"] = 0.55
 
         # First positional arg is typically wav_fpath / audio_prompt_path
-        model.prepare_conditionals(str(wav_path), **kwargs)
+        with _no_grad_ctx():
+            model.prepare_conditionals(str(wav_path), **kwargs)
         conds = getattr(model, "conds", None)
         if conds is not None:
-            self._conds_cache[cache_key] = copy.deepcopy(conds)
+            self._conds_cache[cache_key] = conds
             self._active_conds_key = cache_key
             return True
         return False
@@ -224,7 +234,8 @@ class TTSEngine:
             if "audio_prompt_path" in self._generate_params:
                 gen_kwargs["audio_prompt_path"] = None if conds_ready else str(wav_path)
 
-            wav_tensor = model.generate(clean_text, **gen_kwargs)
+            with _no_grad_ctx():
+                wav_tensor = model.generate(clean_text, **gen_kwargs)
 
         if cancel_event is not None and cancel_event.is_set():
             return b"", TTS_SAMPLE_RATE
