@@ -593,7 +593,7 @@ def create_app(
             try:
                 settings = runtime.store.load_settings()
                 if str(settings.get("llm_provider", "ollama")).lower() == "ollama":
-                    await runtime.llm.ensure_ollama_gpu_ready(
+                    runtime.llm.start_background_ollama_warmup(
                         settings.get("llm_model") or runtime.config.ollama_model
                     )
             except Exception as exc:
@@ -601,6 +601,8 @@ def create_app(
         yield
         for sess in list(runtime.active_sessions):
             await sess.close()
+        if hasattr(runtime.llm, "close"):
+            await runtime.llm.close()
         if runtime.daily_bot is not None:
             runtime.daily_bot.stop()
             runtime.daily_bot = None

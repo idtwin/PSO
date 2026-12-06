@@ -276,6 +276,7 @@ class LLMClient:
     def __init__(self, config: AppConfig) -> None:
         self.config = config
         self._clients: dict[str, AsyncOpenAI] = {}
+        self._warmup_task: asyncio.Task[Any] | None = None
 
     def is_configured(self, provider: str) -> bool:
         preset = PROVIDER_PRESETS.get(provider)
@@ -397,6 +398,48 @@ class LLMClient:
             "restarted": restarted,
         }
 
+    def start_background_ollama_warmup(self, model: str | None = None) -> asyncio.Task[Any]:
+        """Schedule `ensure_ollama_gpu_ready` in the background so FastAPI binds immediately."""
+        if self._warmup_task is not None and not self._warmup_task.done():
+            return self._warmup_task
+
+        async def _runner() -> Any:
+            try:
+                return await self.ensure_ollama_gpu_ready(model)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[ollama] Warmup skipped: {exc}", flush=True)
+                return {"status": "error", "error": str(exc)}
+
+        self._warmup_task = asyncio.create_task(_runner())
+        return self._warmup_task
+
+    async def _await_warmup_if_running(self, provider: str) -> None:
+        """Wait for any in-flight background Ollama warmup/restart so turns never collide with it."""
+        if provider != "ollama":
+            return
+        task = self._warmup_task
+        if task is None or task.done():
+            return
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def close(self) -> None:
+        """Cancel and await any background Ollama warmup task during app shutdown."""
+        task = self._warmup_task
+        self._warmup_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
     async def stream_reply(
         self,
         messages: list[dict[str, str]],
@@ -407,6 +450,7 @@ class LLMClient:
     ) -> AsyncIterator[str]:
         """Yield streamed token deltas, stopping immediately on `cancel_event`."""
         provider, model = self._resolve_provider_and_model(settings)
+        await self._await_warmup_if_running(provider)
         client, preset = self._get_client(provider)
 
         try:
@@ -458,6 +502,7 @@ class LLMClient:
     ) -> str:
         """Run a non-streaming completion call."""
         provider, model = self._resolve_provider_and_model(settings)
+        await self._await_warmup_if_running(provider)
         client, preset = self._get_client(provider)
         try:
             resp = await client.chat.completions.create(

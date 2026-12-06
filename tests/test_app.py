@@ -660,3 +660,39 @@ def test_tunnel_process_waits_for_ready_substring() -> None:
     finally:
         handle.close()
     assert handle.is_alive() is False
+
+
+def test_background_ollama_warmup_does_not_block_health(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = _make_test_config(tmp_path)
+    store = MemoryStore(cfg.data_dir)
+    store.save_settings({"llm_provider": "ollama"})
+    client = LLMClient(cfg)
+
+    warmup_started = False
+
+    async def slow_warmup(_self: LLMClient, model: str | None = None) -> dict[str, Any]:
+        nonlocal warmup_started
+        warmup_started = True
+        await asyncio.sleep(0.35)
+        return {"status": "ready"}
+
+    monkeypatch.setattr(LLMClient, "ensure_ollama_gpu_ready", slow_warmup)
+
+    app = create_app(
+        config=cfg,
+        store=store,
+        llm=client,
+        stt=FakeSTT(),  # type: ignore[arg-type]
+        tts=FakeTTS(cfg.starter_voices_dir, cfg.custom_voices_dir, cfg.voice_previews_dir),
+    )
+
+    t0 = time.monotonic()
+    with TestClient(app) as http:
+        res = http.get("/api/health")
+        elapsed = time.monotonic() - t0
+        assert res.status_code == 200
+        assert elapsed < 0.25
+    assert warmup_started is True
