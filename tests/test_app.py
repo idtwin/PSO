@@ -30,6 +30,7 @@ from llm import LLMClient, SentenceSplitter, normalize_spoken_text
 from memory_store import MemoryStore
 from persona import build_system_prompt
 from tts import TTSEngine, VoiceValidationError, _patch_chatterbox_numpy2_float32
+import tunnel as tunnel_mod
 
 
 def _make_wav_bytes(tmp_path: Path, name: str, duration_s: float, amp: float = 0.25, sr: int = 24000) -> bytes:
@@ -455,3 +456,27 @@ def test_patch_chatterbox_numpy2_float32() -> None:
     src = np.ones(128, dtype=np.float32) * 0.5
     assert mod.norm_loudness(src, 24000).dtype == np.float32
     assert model.norm_loudness(src, 24000).dtype == np.float32
+
+
+def test_tunnel_auto_failover_on_cloudflared_429(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def fake_cf(port: int, timeout_s: float = 15.0) -> tunnel_mod.TunnelHandle:
+        calls.append("cloudflared")
+        raise tunnel_mod.TunnelError("quick tunnel provisioning failed with status 429")
+
+    def fake_lhr(port: int, timeout_s: float = 18.0) -> tunnel_mod.TunnelHandle:
+        calls.append("localhost.run")
+        return tunnel_mod.TunnelHandle(
+            provider="localhost.run",
+            public_url="https://demo123.lhr.life",
+            _closer=lambda: None,
+        )
+
+    monkeypatch.setattr(tunnel_mod, "_start_cloudflared", fake_cf)
+    monkeypatch.setattr(tunnel_mod, "_start_localhost_run", fake_lhr)
+
+    handle = tunnel_mod.start_tunnel(port=8000, provider="auto", ngrok_token="")
+    assert calls == ["cloudflared", "localhost.run"]
+    assert handle.provider == "localhost.run"
+    assert handle.public_url == "https://demo123.lhr.life"

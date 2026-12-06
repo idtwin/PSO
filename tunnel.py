@@ -1,8 +1,12 @@
 """
-tunnel.py — Selectable Colab tunnel launcher (`cloudflared` or `ngrok`) + QR banner.
+tunnel.py — Zero-account Colab tunnel launcher with automatic failover + QR banner.
 
-Provides zero-account `cloudflared` quick tunnels by default, with automatic or
-selectable `ngrok` support if `NGROK_AUTHTOKEN` is provided or Colab throttles quick tunnels.
+Tries providers in order when `provider="auto"`:
+  1. `ngrok` (only if `NGROK_AUTHTOKEN` is provided)
+  2. `cloudflared` (free Cloudflare Quick Tunnel)
+  3. `localhost.run` (free SSH HTTPS/WSS fallback if Cloudflare returns 429)
+  4. `pinggy` (free SSH HTTPS/WSS backup)
+
 Prints a clickable `?token=...` URL, manual 6-digit PIN, and a scannable QR code.
 """
 
@@ -15,7 +19,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
-import time
+import threading
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +29,8 @@ CLOUDFLARED_LINUX_URL = (
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
 )
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+_LOCALHOST_RUN_RE = re.compile(r"https://[a-zA-Z0-9.-]+\.lhr\.(?:life|rocks)")
+_PINGGY_RE = re.compile(r"https://[a-zA-Z0-9.-]+\.(?:a\.pinggy\.(?:link|io)|free\.pinggy\.io)")
 
 
 class TunnelError(RuntimeError):
@@ -52,7 +58,7 @@ def _ensure_cloudflared_binary() -> str:
     system = platform.system().lower()
     if system != "linux":
         raise TunnelError(
-            "cloudflared is not installed on PATH. Install cloudflared or switch TUNNEL_PROVIDER='ngrok'."
+            "cloudflared is not installed on PATH. Install cloudflared or switch TUNNEL_PROVIDER."
         )
 
     dest = Path(tempfile.gettempdir()) / "cloudflared"
@@ -67,42 +73,70 @@ def _ensure_cloudflared_binary() -> str:
     return str(dest)
 
 
-def _start_cloudflared(port: int, timeout_s: float = 35.0) -> TunnelHandle:
-    binary = _ensure_cloudflared_binary()
+def _start_process_tunnel(
+    provider: str,
+    cmd: list[str],
+    url_regex: re.Pattern[str],
+    timeout_s: float = 18.0,
+    fail_substrings: tuple[str, ...] = (),
+) -> TunnelHandle:
+    """
+    Launch a subprocess tunnel, capture its public URL from stdout, and keep draining output.
+
+    Draining stdout in a background thread prevents the subprocess pipe buffer from filling
+    up on long voice calls and lets us detect rate-limit failures (like Cloudflare 429) immediately.
+    """
     proc = subprocess.Popen(
-        [binary, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+        cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
     )
 
-    deadline = time.monotonic() + timeout_s
+    done_event = threading.Event()
     recent_lines: list[str] = []
     public_url: str | None = None
+    failure_reason: str | None = None
 
-    assert proc.stdout is not None
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            break
-        line = proc.stdout.readline()
-        if not line:
-            time.sleep(0.1)
-            continue
-        recent_lines.append(line.rstrip())
-        if len(recent_lines) > 25:
-            recent_lines.pop(0)
-        match = _TRYCLOUDFLARE_RE.search(line)
-        if match:
-            public_url = match.group(0)
-            break
+    def _reader() -> None:
+        nonlocal public_url, failure_reason
+        assert proc.stdout is not None
+        try:
+            for raw_line in iter(proc.stdout.readline, ""):
+                line = raw_line.rstrip()
+                if not done_event.is_set():
+                    if line:
+                        recent_lines.append(line)
+                        if len(recent_lines) > 25:
+                            recent_lines.pop(0)
+                    lower = line.lower()
+                    if fail_substrings and any(sub in lower for sub in fail_substrings):
+                        failure_reason = line
+                        done_event.set()
+                        continue
+                    match = url_regex.search(line)
+                    if match:
+                        public_url = match.group(0)
+                        done_event.set()
+        finally:
+            done_event.set()
+
+    thread = threading.Thread(target=_reader, daemon=True)
+    thread.start()
+    done_event.wait(timeout=timeout_s)
 
     if not public_url:
-        proc.terminate()
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
         tail = "\n".join(recent_lines[-8:])
-        raise TunnelError(
-            f"cloudflared failed to return a public URL within {timeout_s:.0f}s.\n{tail}"
-        )
+        detail = failure_reason or tail or f"timed out after {timeout_s:.0f}s"
+        raise TunnelError(f"{provider} failed to return a public URL: {detail}")
 
     def _close() -> None:
         if proc.poll() is None:
@@ -112,13 +146,77 @@ def _start_cloudflared(port: int, timeout_s: float = 35.0) -> TunnelHandle:
             except subprocess.TimeoutExpired:
                 proc.kill()
 
-    return TunnelHandle(provider="cloudflared", public_url=public_url, _closer=_close)
+    return TunnelHandle(provider=provider, public_url=public_url, _closer=_close)
+
+
+def _start_cloudflared(port: int, timeout_s: float = 15.0) -> TunnelHandle:
+    binary = _ensure_cloudflared_binary()
+    return _start_process_tunnel(
+        provider="cloudflared",
+        cmd=[binary, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+        url_regex=_TRYCLOUDFLARE_RE,
+        timeout_s=timeout_s,
+        fail_substrings=("status 429", "failed with status", "tunnelstore request failed"),
+    )
+
+
+def _start_localhost_run(port: int, timeout_s: float = 18.0) -> TunnelHandle:
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        raise TunnelError("ssh client not found on PATH for localhost.run fallback.")
+    return _start_process_tunnel(
+        provider="localhost.run",
+        cmd=[
+            ssh_bin,
+            "-T",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            f"UserKnownHostsFile={os.devnull}",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ConnectTimeout=10",
+            "-R",
+            f"80:127.0.0.1:{port}",
+            "nokey@localhost.run",
+        ],
+        url_regex=_LOCALHOST_RUN_RE,
+        timeout_s=timeout_s,
+    )
+
+
+def _start_pinggy(port: int, timeout_s: float = 18.0) -> TunnelHandle:
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        raise TunnelError("ssh client not found on PATH for pinggy fallback.")
+    return _start_process_tunnel(
+        provider="pinggy",
+        cmd=[
+            ssh_bin,
+            "-p",
+            "443",
+            "-T",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            f"UserKnownHostsFile={os.devnull}",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ConnectTimeout=10",
+            f"-R0:127.0.0.1:{port}",
+            "free.pinggy.io",
+        ],
+        url_regex=_PINGGY_RE,
+        timeout_s=timeout_s,
+    )
 
 
 def _start_ngrok(port: int, ngrok_token: str) -> TunnelHandle:
     if not ngrok_token:
         raise TunnelError(
-            "NGROK_AUTHTOKEN is required when using ngrok. Add it in Colab Secrets or choose cloudflared."
+            "NGROK_AUTHTOKEN is required when using ngrok. Add it in Colab Secrets or choose auto."
         )
     try:
         from pyngrok import ngrok  # type: ignore
@@ -143,22 +241,49 @@ def start_tunnel(
     """
     Start a public HTTPS/WSS tunnel pointing to local port `port`.
 
-    - `provider="auto"` uses `ngrok` if `ngrok_token` is set, otherwise `cloudflared`.
-    - `provider="cloudflared"` starts a zero-account Cloudflare Quick Tunnel.
-    - `provider="ngrok"` starts a pyngrok HTTPS tunnel.
+    - `provider="auto"` tries `ngrok` (if token set), then `cloudflared`, then `localhost.run`,
+      then `pinggy` — automatically recovering from Cloudflare 429 rate limits on Colab.
     """
     chosen = provider.strip().lower()
+
     if chosen == "auto":
-        chosen = "ngrok" if ngrok_token else "cloudflared"
+        candidates = ["cloudflared", "localhost.run", "pinggy"]
+        if ngrok_token:
+            candidates.insert(0, "ngrok")
+
+        errors: list[str] = []
+        for idx, cand in enumerate(candidates):
+            try:
+                return start_tunnel(port=port, provider=cand, ngrok_token=ngrok_token)
+            except TunnelError as exc:
+                errors.append(f"{cand}: {exc}")
+                if idx + 1 < len(candidates):
+                    print(
+                        f"Tunnel '{cand}' unavailable ({exc}); trying {candidates[idx + 1]}..."
+                    )
+        raise TunnelError("All tunnel providers failed:\n" + "\n".join(errors))
 
     if chosen == "ngrok":
         return _start_ngrok(port, ngrok_token)
     if chosen == "cloudflared":
         return _start_cloudflared(port)
-    raise TunnelError(f"Unknown tunnel provider '{provider}'. Use 'auto', 'cloudflared', or 'ngrok'.")
+    if chosen == "localhost.run":
+        return _start_localhost_run(port)
+    if chosen == "pinggy":
+        return _start_pinggy(port)
+
+    raise TunnelError(
+        f"Unknown tunnel provider '{provider}'. "
+        "Use 'auto', 'cloudflared', 'localhost.run', 'pinggy', or 'ngrok'."
+    )
 
 
-def print_launch_banner(public_url: str, session_token: str, app_pin: str) -> str:
+def print_launch_banner(
+    public_url: str,
+    session_token: str,
+    app_pin: str,
+    provider: str = "",
+) -> str:
     """
     Print the clickable tokenized URL, manual PIN, and a scannable QR code.
 
@@ -169,7 +294,7 @@ def print_launch_banner(public_url: str, session_token: str, app_pin: str) -> st
     auth_url = f"{clean_base}/?token={session_token}"
 
     print("\n" + "=" * 68)
-    print("  AI COMPANION IS LIVE")
+    print("  AI COMPANION IS LIVE" + (f" ({provider})" if provider else ""))
     print("=" * 68)
     print(f"  Instant Phone Link (auto-unlocked): {auth_url}")
     print(f"  Base URL:                           {clean_base}")
