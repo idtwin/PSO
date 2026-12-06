@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -26,6 +27,7 @@ os.environ.setdefault("COMPANION_DATA_DIR", str(Path(tempfile.gettempdir()) / "p
 
 from app import create_app
 from config import AppConfig, load_config, recommend_ollama_model
+import llm as llm_mod
 from llm import LLMClient, SentenceSplitter, normalize_spoken_text
 from memory_store import MemoryStore
 from persona import build_system_prompt
@@ -583,3 +585,78 @@ def test_tunnel_handle_is_alive() -> None:
     assert proc_handle.is_alive() is True
     alive_flag = False
     assert proc_handle.is_alive() is False
+
+
+def test_sentence_splitter_coalesces_followup_sentences() -> None:
+    splitter = SentenceSplitter()
+    chunks: list[str] = []
+    for piece in ["Hey there babe! ", "I missed you. ", "How was work today?"]:
+        chunks.extend(splitter.feed(piece))
+    # Only chunk 1 has been emitted eagerly; the short follow-ups wait in the buffer.
+    assert chunks == ["Hey there babe!"]
+    chunks.extend(splitter.flush())
+    assert chunks == ["Hey there babe!", "I missed you. How was work today?"]
+
+
+def test_ollama_gpu_ready_auto_restarts_on_cpu_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    cfg = _make_test_config(tmp_path)
+    client = LLMClient(cfg)
+
+    ps_calls = 0
+
+    def fake_ps(root_url: str, timeout_s: float = 3.0) -> list[dict[str, Any]]:
+        nonlocal ps_calls
+        ps_calls += 1
+        if ps_calls == 1:
+            return [{"name": "test-model", "size": 5_000_000_000, "size_vram": 0}]
+        return [{"name": "test-model", "size": 5_000_000_000, "size_vram": 5_000_000_000}]
+
+    monkeypatch.setattr(llm_mod, "_ollama_is_reachable", lambda root, timeout_s=1.5: True)
+    monkeypatch.setattr(llm_mod, "_cuda_info", lambda: (True, 15.0))
+    monkeypatch.setattr(llm_mod, "_ollama_warmup_request", lambda root, model, timeout_s=90.0: None)
+    monkeypatch.setattr(llm_mod, "_ollama_ps_models", fake_ps)
+    monkeypatch.setattr(llm_mod, "_restart_ollama_with_nvidia_libs", lambda root, vram_gb=0.0: True)
+
+    async def _run() -> dict[str, Any]:
+        with monkeypatch.context() as mp:
+            mp.setattr(llm_mod.sys, "platform", "linux")
+            return await client.ensure_ollama_gpu_ready("test-model")
+
+    result = asyncio.run(_run())
+    assert result["status"] == "ready"
+    assert result["restarted"] is True
+    assert result["gpu_pct"] == 100.0
+    assert ps_calls == 2
+
+
+def test_tunnel_process_waits_for_ready_substring() -> None:
+    t0 = time.monotonic()
+    handle = tunnel_mod._start_process_tunnel(
+        provider="cloudflared",
+        cmd=[
+            sys.executable,
+            "-u",
+            "-c",
+            (
+                "import time; "
+                "print('https://demo.trycloudflare.com', flush=True); "
+                "time.sleep(0.15); "
+                "print('Registered tunnel connection', flush=True); "
+                "time.sleep(5)"
+            ),
+        ],
+        url_regex=tunnel_mod._TRYCLOUDFLARE_RE,
+        timeout_s=5.0,
+        ready_substrings=("registered tunnel connection",),
+    )
+    elapsed = time.monotonic() - t0
+    try:
+        assert handle.public_url == "https://demo.trycloudflare.com"
+        assert elapsed >= 0.12
+        assert handle.is_alive() is True
+    finally:
+        handle.close()
+    assert handle.is_alive() is False

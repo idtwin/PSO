@@ -9,8 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
 from typing import Any, AsyncIterator
+from urllib.parse import urlparse
 
 from openai import AsyncOpenAI
 
@@ -125,7 +132,7 @@ class SentenceSplitter:
             if "<think>" in lower_buf and "</think>" not in lower_buf:
                 break
 
-            min_sentence = 12 if not self._first_emitted else 16
+            min_sentence = 12 if not self._first_emitted else 45
             split_idx = self._find_split(self._SENTENCE_END, min_sentence)
 
             if split_idx is None and not self._first_emitted and len(self._buffer) >= 40:
@@ -149,6 +156,118 @@ class SentenceSplitter:
             self._first_emitted = True
             return [tail]
         return []
+
+
+def _ollama_root_url(base_url: str) -> str | None:
+    """Return `scheme://host:port` when `base_url` targets local Ollama, else None."""
+    raw = (base_url or "").strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower()
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        return None
+    scheme = parsed.scheme or "http"
+    return f"{scheme}://{parsed.netloc}"
+
+
+def _ollama_is_reachable(root_url: str, timeout_s: float = 1.5) -> bool:
+    try:
+        req = urllib.request.Request(f"{root_url.rstrip('/')}/api/tags")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _ollama_warmup_request(root_url: str, model: str, timeout_s: float = 90.0) -> None:
+    payload = json.dumps(
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": False,
+            "keep_alive": -1,
+            "options": {"num_predict": 1},
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{root_url.rstrip('/')}/api/chat",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        resp.read()
+
+
+def _ollama_ps_models(root_url: str, timeout_s: float = 3.0) -> list[dict[str, Any]]:
+    try:
+        req = urllib.request.Request(f"{root_url.rstrip('/')}/api/ps")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        models = data.get("models")
+        return models if isinstance(models, list) else []
+    except Exception:
+        return []
+
+
+def _cuda_info() -> tuple[bool, float]:
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return False, 0.0
+        total_gb = float(torch.cuda.get_device_properties(0).total_memory) / (1024**3)
+        return True, total_gb
+    except Exception:
+        return False, 0.0
+
+
+def _release_torch_cuda_cache() -> None:
+    try:
+        torch = sys.modules.get("torch")
+        if torch is not None and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _restart_ollama_with_nvidia_libs(root_url: str, vram_gb: float = 0.0) -> bool:
+    """Restart local Ollama daemon on Linux/Colab with NVIDIA driver paths on LD_LIBRARY_PATH."""
+    if not sys.platform.startswith("linux") or not shutil.which("ollama"):
+        return False
+
+    env = os.environ.copy()
+    nvidia_paths = ["/usr/lib64-nvidia", "/usr/local/cuda/lib64"]
+    existing_ld = env.get("LD_LIBRARY_PATH", "").strip()
+    existing_parts = [p for p in existing_ld.split(":") if p]
+    merged_ld = [p for p in nvidia_paths if p not in existing_parts] + existing_parts
+    env["LD_LIBRARY_PATH"] = ":".join(merged_ld)
+
+    parsed = urlparse(root_url)
+    env.setdefault("OLLAMA_HOST", parsed.netloc or "127.0.0.1:11434")
+    env["OLLAMA_FLASH_ATTENTION"] = "1"
+    env["OLLAMA_KV_CACHE_TYPE"] = "q8_0"
+    env["OLLAMA_KEEP_ALIVE"] = "-1"
+    env.setdefault("OLLAMA_CONTEXT_LENGTH", "8192" if vram_gb >= 20.0 else "4096")
+
+    subprocess.run(["pkill", "-x", "ollama"], check=False)
+    for _ in range(12):
+        if not _ollama_is_reachable(root_url, timeout_s=0.5):
+            break
+        time.sleep(0.25)
+
+    subprocess.Popen(
+        ["ollama", "serve"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(40):
+        if _ollama_is_reachable(root_url, timeout_s=0.5):
+            return True
+        time.sleep(0.5)
+    return False
 
 
 class LLMClient:
@@ -204,12 +323,86 @@ class LLMClient:
             model = self.config.ollama_model if provider == "ollama" else PROVIDER_PRESETS[provider]["default_model"]
         return provider, model
 
+    async def ensure_ollama_gpu_ready(self, model: str | None = None) -> dict[str, Any]:
+        """
+        Pre-warm local Ollama model and verify GPU offloading.
+
+        On Google Colab, `ollama serve` can silently fall back to CPU (`size_vram == 0`)
+        unless `/usr/lib64-nvidia` is on `LD_LIBRARY_PATH`. When detected on Linux with CUDA
+        present, restarts Ollama with NVIDIA library paths and re-warms the model.
+        """
+        root = _ollama_root_url(self.config.ollama_base_url)
+        if not root:
+            return {"status": "skipped"}
+        if not await asyncio.to_thread(_ollama_is_reachable, root):
+            return {"status": "unreachable"}
+
+        target_model = (model or self.config.ollama_model).strip()
+        _release_torch_cuda_cache()
+
+        t0 = time.perf_counter()
+        await asyncio.to_thread(_ollama_warmup_request, root, target_model)
+        ps_models = await asyncio.to_thread(_ollama_ps_models, root)
+
+        def _extract_stats(entries: list[dict[str, Any]]) -> tuple[int, int]:
+            chosen = None
+            for entry in entries:
+                name = str(entry.get("name") or entry.get("model") or "")
+                if target_model and (name == target_model or target_model in name or name in target_model):
+                    chosen = entry
+                    break
+            if chosen is None and entries:
+                chosen = entries[0]
+            if not isinstance(chosen, dict):
+                return 0, 0
+            return int(chosen.get("size") or 0), int(chosen.get("size_vram") or 0)
+
+        size, size_vram = _extract_stats(ps_models)
+        cuda_available, vram_gb = await asyncio.to_thread(_cuda_info)
+        restarted = False
+
+        if sys.platform.startswith("linux") and cuda_available and size > 0 and size_vram == 0:
+            print(
+                "[ollama] WARNING: Model loaded 100% on CPU despite CUDA GPU! "
+                "Restarting ollama with LD_LIBRARY_PATH=/usr/lib64-nvidia...",
+                flush=True,
+            )
+            restarted = await asyncio.to_thread(_restart_ollama_with_nvidia_libs, root, vram_gb)
+            if restarted:
+                _release_torch_cuda_cache()
+                await asyncio.to_thread(_ollama_warmup_request, root, target_model)
+                ps_models = await asyncio.to_thread(_ollama_ps_models, root)
+                size, size_vram = _extract_stats(ps_models)
+
+        elapsed = time.perf_counter() - t0
+        gpu_pct = (100.0 * size_vram / size) if size > 0 else 0.0
+        print(
+            f"[ollama] Ready: {target_model} — GPU offload: {gpu_pct:.0f}% "
+            f"({size_vram / 1e9:.2f}/{size / 1e9:.2f} GB VRAM) in {elapsed:.1f}s",
+            flush=True,
+        )
+        if cuda_available and size > 0 and gpu_pct < 95.0:
+            print(
+                "[ollama] Tip: Part of the model spilled off GPU VRAM. Switching Colab runtime to L4 (24GB) "
+                "or shortening context keeps 100% of layers on GPU.",
+                flush=True,
+            )
+
+        return {
+            "status": "ready",
+            "model": target_model,
+            "size": size,
+            "size_vram": size_vram,
+            "gpu_pct": gpu_pct,
+            "restarted": restarted,
+        }
+
     async def stream_reply(
         self,
         messages: list[dict[str, str]],
         settings: dict[str, Any],
         cancel_event: asyncio.Event | None = None,
-        max_tokens: int = 150,
+        max_tokens: int = 110,
         temperature: float = 0.88,
     ) -> AsyncIterator[str]:
         """Yield streamed token deltas, stopping immediately on `cancel_event`."""

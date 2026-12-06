@@ -115,13 +115,14 @@ class STTEngine:
             from faster_whisper import WhisperModel
 
             if torch.cuda.is_available() and _preload_cuda12_libs():
-                for compute_type in ("float16", "int8_float16"):
+                for compute_type in ("int8_float16", "float16"):
                     try:
                         self._model = WhisperModel(
                             self.model_size,
                             device="cuda",
                             compute_type=compute_type,
                         )
+                        print(f"[stt] Whisper {self.model_size} loaded on cuda ({compute_type})", flush=True)
                         return self._model
                     except Exception as exc:
                         logger.warning("Whisper CUDA (%s) failed: %s", compute_type, exc)
@@ -131,6 +132,7 @@ class STTEngine:
                 device="cpu",
                 compute_type="int8",
             )
+            print(f"[stt] Whisper {self.model_size} loaded on cpu (int8)", flush=True)
             return self._model
 
     def _run_transcribe(self, model: Any, audio: np.ndarray) -> str:

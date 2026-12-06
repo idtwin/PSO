@@ -89,6 +89,8 @@ def _start_process_tunnel(
     url_regex: re.Pattern[str],
     timeout_s: float = 18.0,
     fail_substrings: tuple[str, ...] = (),
+    ready_substrings: tuple[str, ...] = (),
+    post_ready_sleep_s: float = 0.0,
 ) -> TunnelHandle:
     """
     Launch a subprocess tunnel, capture its public URL from stdout, and keep draining output.
@@ -110,9 +112,10 @@ def _start_process_tunnel(
     recent_lines: list[str] = []
     public_url: str | None = None
     failure_reason: str | None = None
+    ready_seen = not bool(ready_substrings)
 
     def _reader() -> None:
-        nonlocal public_url, failure_reason
+        nonlocal public_url, failure_reason, ready_seen
         assert proc.stdout is not None
         try:
             for raw_line in iter(proc.stdout.readline, ""):
@@ -128,19 +131,25 @@ def _start_process_tunnel(
                         done_event.set()
                         continue
                     match = url_regex.search(line)
-                    if match:
+                    if match and public_url is None:
                         public_url = match.group(0)
-                        done_event.set()
+                        if ready_seen:
+                            done_event.set()
+                    if ready_substrings and not ready_seen and any(sub in lower for sub in ready_substrings):
+                        ready_seen = True
+                        if public_url:
+                            done_event.set()
         finally:
             done_event.set()
-            if public_url and not closed_by_user.is_set():
+            if public_url and ready_seen and not closed_by_user.is_set():
                 print(f"\n[tunnel] {provider} disconnected unexpectedly (exit={proc.poll()}).")
 
     thread = threading.Thread(target=_reader, daemon=True)
     thread.start()
     done_event.wait(timeout=timeout_s)
 
-    if not public_url:
+    if not public_url or failure_reason or not ready_seen:
+        closed_by_user.set()
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -149,7 +158,10 @@ def _start_process_tunnel(
                 proc.kill()
         tail = "\n".join(recent_lines[-8:])
         detail = failure_reason or tail or f"timed out after {timeout_s:.0f}s"
-        raise TunnelError(f"{provider} failed to return a public URL: {detail}")
+        raise TunnelError(f"{provider} failed to return a ready public URL: {detail}")
+
+    if post_ready_sleep_s > 0 and proc.poll() is None:
+        time.sleep(post_ready_sleep_s)
 
     def _close() -> None:
         closed_by_user.set()
@@ -168,7 +180,7 @@ def _start_process_tunnel(
     )
 
 
-def _start_cloudflared(port: int, timeout_s: float = 15.0) -> TunnelHandle:
+def _start_cloudflared(port: int, timeout_s: float = 25.0) -> TunnelHandle:
     binary = _ensure_cloudflared_binary()
     return _start_process_tunnel(
         provider="cloudflared",
@@ -184,6 +196,8 @@ def _start_cloudflared(port: int, timeout_s: float = 15.0) -> TunnelHandle:
         url_regex=_TRYCLOUDFLARE_RE,
         timeout_s=timeout_s,
         fail_substrings=("status 429", "failed with status", "tunnelstore request failed"),
+        ready_substrings=("registered tunnel connection",),
+        post_ready_sleep_s=2.5,
     )
 
 
@@ -271,7 +285,7 @@ def _start_ngrok(port: int, ngrok_token: str) -> TunnelHandle:
 def _verify_public_health(
     public_url: str,
     health_path: str = "/api/health",
-    timeout_s: float = 15.0,
+    timeout_s: float = 25.0,
 ) -> bool:
     """Confirm the public tunnel URL actually reaches FastAPI (catches Cloudflare Error 1033)."""
     target = f"{public_url.rstrip('/')}{health_path}"

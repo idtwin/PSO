@@ -268,7 +268,6 @@ class TTSEngine:
                 audio = np.asarray(wav_tensor, dtype=np.float32)
         finally:
             del wav_tensor
-            _release_cuda_cache()
 
         sr = int(getattr(model, "sr", TTS_SAMPLE_RATE))
 
@@ -385,6 +384,7 @@ class TTSEngine:
         tmp_path = preview_path.with_suffix(".tmp.wav")
         sf.write(tmp_path, audio, sr, subtype="PCM_16")
         tmp_path.replace(preview_path)
+        _release_cuda_cache()
         return preview_path
 
     @staticmethod

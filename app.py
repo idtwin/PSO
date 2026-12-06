@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -226,72 +227,111 @@ class ConversationSession:
         settings: dict[str, Any],
         cancel_event: asyncio.Event,
         speak: bool,
+        stt_elapsed_s: float | None = None,
     ) -> str:
-        """Stream LLM deltas, split into early spoken chunks, synthesize TTS, and emit audio."""
+        """Stream LLM deltas overlapped with Chatterbox TTS synthesis via an async queue."""
         self._turn_seq += 1
         turn_id = self._turn_seq
         persona_name = str(settings.get("persona_name") or "Luna")
         voice_id = str(settings.get("voice_id") or "velvet")
+        provider_name = str(settings.get("llm_provider") or "ollama")
 
         splitter = SentenceSplitter()
         collected_parts: list[str] = []
         audio_started = False
         use_daily = self.runtime.daily_bot is not None
 
-        async def _speak_chunk(raw_chunk: str) -> None:
-            nonlocal audio_started
+        t_start = time.perf_counter()
+        llm_first_tok_s: float | None = None
+        first_audio_s: float | None = None
+        tts_chunks = 0
+
+        tts_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        producer_error: BaseException | None = None
+
+        async def _enqueue_raw_chunk(raw_chunk: str) -> None:
             spoken = normalize_spoken_text(raw_chunk, persona_name=persona_name)
             if not spoken or cancel_event.is_set():
                 return
-
             collected_parts.append(spoken)
             await self.send_json({"type": "assistant_delta", "text": spoken + " ", "turn_id": turn_id})
+            if speak and not self._speaker_muted and not cancel_event.is_set():
+                tts_queue.put_nowait(spoken)
 
-            if not speak or self._speaker_muted or cancel_event.is_set():
-                return
-
-            pcm_bytes, sr = await asyncio.to_thread(
-                self.runtime.tts.synthesize_pcm16,
-                spoken,
-                voice_id,
-                cancel_event,
-            )
-            if not pcm_bytes or cancel_event.is_set():
-                return
-
-            if not audio_started:
-                audio_started = True
-                await self.send_json({"type": "state", "state": "speaking"})
-                if not use_daily:
-                    await self.send_json({"type": "audio_start", "sample_rate": sr, "turn_id": turn_id})
-
-            if use_daily and self.runtime.daily_bot is not None:
-                self.runtime.daily_bot.send_audio(pcm_bytes)
-            else:
-                # Stream 16 KB slices so mobile browsers can start buffering immediately.
-                slice_size = 16384
-                for idx in range(0, len(pcm_bytes), slice_size):
+        async def _produce_chunks() -> None:
+            nonlocal llm_first_tok_s, producer_error
+            try:
+                async for delta in self.runtime.llm.stream_reply(
+                    messages=messages,
+                    settings=settings,
+                    cancel_event=cancel_event,
+                ):
                     if cancel_event.is_set():
                         break
-                    await self.send_bytes(pcm_bytes[idx : idx + slice_size])
+                    if llm_first_tok_s is None and delta:
+                        llm_first_tok_s = time.perf_counter() - t_start
+                    for sentence in splitter.feed(delta):
+                        if cancel_event.is_set():
+                            break
+                        await _enqueue_raw_chunk(sentence)
 
-        async for delta in self.runtime.llm.stream_reply(
-            messages=messages,
-            settings=settings,
-            cancel_event=cancel_event,
-        ):
-            if cancel_event.is_set():
-                break
-            for sentence in splitter.feed(delta):
-                if cancel_event.is_set():
-                    break
-                await _speak_chunk(sentence)
+                if not cancel_event.is_set():
+                    for tail in splitter.flush():
+                        if cancel_event.is_set():
+                            break
+                        await _enqueue_raw_chunk(tail)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                producer_error = exc
+            finally:
+                tts_queue.put_nowait(None)
 
-        if not cancel_event.is_set():
-            for tail in splitter.flush():
-                if cancel_event.is_set():
+        producer_task = asyncio.create_task(_produce_chunks())
+        try:
+            while True:
+                spoken = await tts_queue.get()
+                if spoken is None or cancel_event.is_set():
                     break
-                await _speak_chunk(tail)
+
+                pcm_bytes, sr = await asyncio.to_thread(
+                    self.runtime.tts.synthesize_pcm16,
+                    spoken,
+                    voice_id,
+                    cancel_event,
+                )
+                if not pcm_bytes or cancel_event.is_set():
+                    continue
+
+                tts_chunks += 1
+                if first_audio_s is None:
+                    first_audio_s = time.perf_counter() - t_start
+
+                if not audio_started:
+                    audio_started = True
+                    await self.send_json({"type": "state", "state": "speaking"})
+                    if not use_daily:
+                        await self.send_json({"type": "audio_start", "sample_rate": sr, "turn_id": turn_id})
+
+                if use_daily and self.runtime.daily_bot is not None:
+                    self.runtime.daily_bot.send_audio(pcm_bytes)
+                else:
+                    # Stream 16 KB slices so mobile browsers can start buffering immediately.
+                    slice_size = 16384
+                    for idx in range(0, len(pcm_bytes), slice_size):
+                        if cancel_event.is_set():
+                            break
+                        await self.send_bytes(pcm_bytes[idx : idx + slice_size])
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+            try:
+                await producer_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        if producer_error is not None and not cancel_event.is_set():
+            raise producer_error
 
         if audio_started and not use_daily:
             await self.send_json({"type": "audio_end", "turn_id": turn_id})
@@ -299,6 +339,19 @@ class ConversationSession:
         full_text = " ".join(collected_parts).strip()
         if full_text:
             await self.send_json({"type": "assistant_done", "text": full_text, "turn_id": turn_id})
+
+        if not cancel_event.is_set():
+            total_s = time.perf_counter() - t_start
+            parts = []
+            if stt_elapsed_s is not None:
+                parts.append(f"stt={stt_elapsed_s:.2f}s")
+            if llm_first_tok_s is not None:
+                parts.append(f"llm_first_tok={llm_first_tok_s:.2f}s")
+            if first_audio_s is not None:
+                parts.append(f"first_audio={first_audio_s:.2f}s")
+            parts.append(f"total={total_s:.2f}s (provider={provider_name}, tts_chunks={tts_chunks})")
+            print("[turn] " + " | ".join(parts), flush=True)
+
         return full_text
 
     def _build_conversation_messages(self, settings: dict[str, Any], user_text: str) -> list[dict[str, str]]:
@@ -406,6 +459,7 @@ class ConversationSession:
 
         async def _run(cancel_event: asyncio.Event) -> None:
             await self.send_json({"type": "state", "state": "thinking"})
+            t_stt = time.perf_counter()
             try:
                 transcript = await asyncio.to_thread(
                     self.runtime.stt.transcribe_pcm16,
@@ -416,6 +470,7 @@ class ConversationSession:
                 await self.send_json({"type": "error", "message": f"Speech recognition error: {exc}"})
                 await self.send_json({"type": "state", "state": "listening"})
                 return
+            stt_elapsed_s = time.perf_counter() - t_stt
 
             if not transcript or cancel_event.is_set():
                 if not cancel_event.is_set():
@@ -441,6 +496,7 @@ class ConversationSession:
                     settings=settings,
                     cancel_event=cancel_event,
                     speak=True,
+                    stt_elapsed_s=stt_elapsed_s,
                 )
                 if reply:
                     self.runtime.store.append_chat_turn(
@@ -533,6 +589,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if type(runtime.llm) is LLMClient:
+            try:
+                settings = runtime.store.load_settings()
+                if str(settings.get("llm_provider", "ollama")).lower() == "ollama":
+                    await runtime.llm.ensure_ollama_gpu_ready(
+                        settings.get("llm_model") or runtime.config.ollama_model
+                    )
+            except Exception as exc:
+                logger.warning("Startup Ollama GPU warmup skipped: %s", exc)
         yield
         for sess in list(runtime.active_sessions):
             await sess.close()
