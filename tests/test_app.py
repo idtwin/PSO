@@ -809,7 +809,7 @@ def test_design_custom_voice_validation_and_trimming(
     )
     assert created["id"] == "custom-amara"
     assert created["is_custom"] is True
-    assert created["duration_s"] <= 12.1
+    assert created["duration_s"] <= 9.6
     assert "AI-designed:" in created["description"]
     assert any("Generating" in s for s in stages)
     assert any(v["id"] == "custom-amara" for v in engine.list_voices())
@@ -945,3 +945,19 @@ def test_ensure_qwen_venv_uses_without_pip_and_cleans_stale_dir(
     assert "--without-pip" in venv_cmds[0]
     assert "--system-site-packages" in venv_cmds[0]
     assert any("uv" in c[0] and "--python" in c and "qwen-tts" in c for c in commands)
+
+
+def test_trim_silences_for_cloning_strips_dead_air_and_caps_at_9_5s() -> None:
+    sr = 24000
+    t_tone = np.linspace(0.0, 3.0, int(sr * 3.0), endpoint=False, dtype=np.float32)
+    tone = (0.25 * np.sin(2.0 * np.pi * 220.0 * t_tone)).astype(np.float32)
+    lead_silence = np.zeros(int(sr * 1.5), dtype=np.float32)
+    mid_silence = np.zeros(int(sr * 1.2), dtype=np.float32)
+    trail_silence = np.zeros(int(sr * 1.5), dtype=np.float32)
+
+    clip = np.concatenate([lead_silence, tone, mid_silence, tone, trail_silence])
+    trimmed = tts_mod._trim_silences_for_cloning(clip, sr, max_duration_s=9.5)
+    trimmed_dur = float(trimmed.size) / float(sr)
+
+    assert 6.0 <= trimmed_dur <= 6.8
+    assert float(np.sqrt(np.mean(trimmed * trimmed))) > 0.12

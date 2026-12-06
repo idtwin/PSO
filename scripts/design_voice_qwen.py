@@ -21,8 +21,8 @@ from qwen_tts import Qwen3TTSModel  # type: ignore
 
 DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 DEFAULT_TEXT = (
-    "Hey there, I'm so glad you called tonight. Take a slow breath, get comfortable, "
-    "and tell me everything that's on your mind."
+    "Hey there, it is so good to hear your voice tonight. Tell me everything about "
+    "your day because I really missed talking with you."
 )
 
 
@@ -30,7 +30,7 @@ def _load_qwen_model(model_id: str, device_map: str, dtype: Any) -> Any:
     """Load Qwen3TTSModel handling minor `dtype` vs `torch_dtype` kwarg differences."""
     common_kwargs = {
         "device_map": device_map,
-        "attn_implementation": "sdpa",
+        "attn_implementation": "eager",
     }
     try:
         return Qwen3TTSModel.from_pretrained(model_id, dtype=dtype, **common_kwargs)
@@ -39,17 +39,20 @@ def _load_qwen_model(model_id: str, device_map: str, dtype: Any) -> Any:
 
 
 def _synthesize_with_model(model: Any, text: str, language: str, instruct: str) -> tuple[np.ndarray, int]:
+    clean_text = " ".join((text or "").split()).strip()
+    clean_instruct = " ".join((instruct or "").split()).strip()
     with torch.no_grad():
         wavs, sr = model.generate_voice_design(
-            text=text,
+            text=clean_text,
             language=language,
-            instruct=instruct,
+            instruct=clean_instruct,
         )
     if not wavs:
         raise RuntimeError("Qwen3-TTS VoiceDesign returned empty audio.")
     audio = np.asarray(wavs[0], dtype=np.float32).squeeze()
     if audio.ndim > 1:
-        audio = np.mean(audio, axis=0).astype(np.float32)
+        axis = 1 if audio.shape[0] > audio.shape[1] else 0
+        audio = np.mean(audio, axis=axis).astype(np.float32)
     if audio.size == 0:
         raise RuntimeError("Qwen3-TTS VoiceDesign produced zero audio samples.")
     return audio, int(sr or 24000)
@@ -69,26 +72,62 @@ def main() -> int:
 
     use_cuda = torch.cuda.is_available()
     model = None
+    audio: np.ndarray | None = None
+    sr = 24000
+    used_dtype_name = "cpu-float32"
 
     if use_cuda:
-        gpu_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-        try:
-            model = _load_qwen_model(args.model, device_map="cuda:0", dtype=gpu_dtype)
-            audio, sr = _synthesize_with_model(model, args.text, args.language, args.instruct)
-        except torch.cuda.OutOfMemoryError:
-            print("CUDA out of memory for Qwen3-TTS; retrying on CPU (float32)...", file=sys.stderr, flush=True)
-            model = None
-            torch.cuda.empty_cache()
-            model = _load_qwen_model(args.model, device_map="cpu", dtype=torch.float32)
-            audio, sr = _synthesize_with_model(model, args.text, args.language, args.instruct)
+        total_vram_gb = float(torch.cuda.get_device_properties(0).total_memory) / (1024**3)
+        if total_vram_gb >= 18.0:
+            fallback_half = (
+                ("cuda:0", torch.bfloat16, "bfloat16")
+                if torch.cuda.is_bf16_supported()
+                else ("cuda:0", torch.float16, "float16")
+            )
+            candidates = [
+                ("cuda:0", torch.float32, "float32"),
+                fallback_half,
+                ("cpu", torch.float32, "cpu-float32"),
+            ]
+        else:
+            candidates = [
+                ("cuda:0", torch.float16, "float16"),
+                ("cpu", torch.float32, "cpu-float32"),
+            ]
     else:
-        model = _load_qwen_model(args.model, device_map="cpu", dtype=torch.float32)
-        audio, sr = _synthesize_with_model(model, args.text, args.language, args.instruct)
+        candidates = [("cpu", torch.float32, "cpu-float32")]
+
+    for device_map, dtype, dtype_name in candidates:
+        try:
+            model = _load_qwen_model(args.model, device_map=device_map, dtype=dtype)
+            audio, sr = _synthesize_with_model(model, args.text, args.language, args.instruct)
+            used_dtype_name = dtype_name
+            break
+        except torch.cuda.OutOfMemoryError:
+            print(
+                f"CUDA OOM for Qwen3-TTS ({dtype_name}); falling back...",
+                file=sys.stderr,
+                flush=True,
+            )
+            model = None
+            if use_cuda:
+                torch.cuda.empty_cache()
+
+    if audio is None:
+        raise RuntimeError("Qwen3-TTS VoiceDesign failed on all precision fallbacks.")
 
     peak = float(np.max(np.abs(audio)))
     if peak > 0:
         target_peak = 10.0 ** (-3.0 / 20.0)
         audio = np.clip(audio * (target_peak / peak), -1.0, 1.0)
+
+    dur = float(audio.size) / float(sr)
+    rms = float(np.sqrt(np.mean(audio * audio)))
+    print(
+        f"[voice-design] Qwen3-TTS generated {dur:.2f}s @ {sr}Hz "
+        f"(dtype={used_dtype_name}, attn=eager, rms={rms:.4f})",
+        flush=True,
+    )
 
     sf.write(out_path, audio, sr, subtype="PCM_16")
     return 0

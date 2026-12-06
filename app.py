@@ -325,8 +325,8 @@ class ConversationSession:
                 if use_daily and self.runtime.daily_bot is not None:
                     self.runtime.daily_bot.send_audio(pcm_bytes)
                 else:
-                    # Stream 16 KB slices so mobile browsers can start buffering immediately.
-                    slice_size = 16384
+                    # Stream 48 KB slices (1.0s @ 24kHz PCM16) to minimize WebSocket frame gaps.
+                    slice_size = 48000
                     for idx in range(0, len(pcm_bytes), slice_size):
                         if cancel_event.is_set():
                             break

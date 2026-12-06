@@ -963,10 +963,10 @@
           <h2>Design a Voice from Text</h2>
           <p class="section-desc">Describe any accent, tone, or vibe — generated on your Colab GPU with Qwen3-TTS and saved permanently to Drive.</p>
           <div class="preset-chips" aria-label="Quick voice presets">
-            <button type="button" class="preset-chip" data-name="Amara" data-desc="Warm, smooth African American woman in her late 20s, expressive, slightly husky late-night voice, relaxed natural conversational cadence">Warm African American</button>
-            <button type="button" class="preset-chip" data-name="Savannah" data-desc="Soft, charming Southern American woman in her late 20s, warm honeyed tone, playful unhurried cadence">Velvet Southern</button>
-            <button type="button" class="preset-chip" data-name="Jade" data-desc="Low, smoky, slightly raspy woman in her early 30s, intimate confident tone, close-mic conversational feel">Smoky Raspy</button>
-            <button type="button" class="preset-chip" data-name="Elena" data-desc="Warm, expressive Latina woman in her mid 20s with a subtle natural accent, playful affectionate energy, bright conversational rhythm">Playful Latina</button>
+            <button type="button" class="preset-chip" data-name="Amara" data-desc="Warm, clear, expressive African American woman in her late 20s, smooth velvety tone, natural steady conversational cadence, clean studio audio">Warm African American</button>
+            <button type="button" class="preset-chip" data-name="Savannah" data-desc="Warm, clear Southern American woman in her late 20s, smooth honeyed tone, friendly steady conversational cadence, clean studio audio">Velvet Southern</button>
+            <button type="button" class="preset-chip" data-name="Jade" data-desc="Confident, warm alto woman in her early 30s with a slight natural texture, clear intimate conversational tone, clean studio audio">Smoky Raspy</button>
+            <button type="button" class="preset-chip" data-name="Elena" data-desc="Warm, clear, expressive Latina woman in her mid 20s with a subtle natural accent, playful affectionate tone, steady conversational rhythm, clean studio audio">Playful Latina</button>
           </div>
           <div class="field">
             <label for="designNameInput">Voice Name</label>
@@ -1260,7 +1260,7 @@
         src.connect(ctx.destination);
 
         if (epoch !== state.playbackEpoch) return;
-        const startAt = Math.max(ctx.currentTime + 0.02, state.nextPlayTime);
+        const startAt = Math.max(ctx.currentTime + 0.06, state.nextPlayTime);
         state.nextPlayTime = startAt + audioBuf.duration;
         state.activeSources.add(src);
         src.onended = () => {

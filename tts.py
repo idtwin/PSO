@@ -45,9 +45,105 @@ from config import (
 QWEN_VOICE_DESIGN_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 QWEN_VENV_DIR = Path(tempfile.gettempdir()) / "pso_qwen_tts_venv"
 DEFAULT_DESIGN_SAMPLE_TEXT = (
-    "Hey there, I'm so glad you called tonight. Take a slow breath, get comfortable, "
-    "and tell me everything that's on your mind."
+    "Hey there, it is so good to hear your voice tonight. Tell me everything about "
+    "your day because I really missed talking with you."
 )
+
+
+def _trim_silences_for_cloning(
+    audio: np.ndarray,
+    sr: int,
+    max_duration_s: float = 9.5,
+) -> np.ndarray:
+    """
+    Remove leading/trailing dead air, compress long pauses (>0.30s -> 0.18s),
+    and keep reference WAVs inside Chatterbox Turbo's 10s `DEC_COND_LEN` window.
+    """
+    mono = np.asarray(audio, dtype=np.float32).squeeze()
+    if sr <= 0 or mono.size == 0:
+        return mono
+
+    hop = max(1, int(round(0.02 * sr)))  # 20ms frame
+    n_frames = mono.size // hop
+    max_samples = max(1, int(round(max_duration_s * sr)))
+
+    def _cap_and_fade(sig: np.ndarray, tail_fade_s: float = 0.025) -> np.ndarray:
+        out = sig[:max_samples].copy()
+        lead_fade = min(int(round(0.015 * sr)), out.size // 4)
+        tail_fade = min(int(round(tail_fade_s * sr)), out.size // 4)
+        if lead_fade > 0:
+            out[:lead_fade] *= np.linspace(0.0, 1.0, lead_fade, dtype=np.float32)
+        if tail_fade > 0:
+            out[-tail_fade:] *= np.linspace(1.0, 0.0, tail_fade, dtype=np.float32)
+        return out.astype(np.float32)
+
+    if n_frames == 0:
+        return _cap_and_fade(mono)
+
+    frames = mono[: n_frames * hop].reshape(n_frames, hop)
+    frame_rms = np.sqrt(np.mean(frames * frames, axis=1))
+    active = frame_rms >= 0.012
+
+    if not np.any(active):
+        return _cap_and_fade(mono)
+
+    margin_frames = max(1, int(round(0.06 / 0.02)))  # 60ms edge pad
+    first_idx = int(np.argmax(active))
+    last_idx = int(len(active) - 1 - np.argmax(active[::-1]))
+    trim_start_frame = max(0, first_idx - margin_frames)
+    trim_end_frame = min(n_frames, last_idx + 1 + margin_frames)
+
+    gap_trigger_frames = int(round(0.30 / 0.02))  # 15 frames (>0.30s)
+    left_keep = 4
+    right_keep = 5
+
+    keep_segments: list[np.ndarray] = []
+    seg_start_frame = trim_start_frame
+    idx = first_idx
+    while idx <= last_idx:
+        if active[idx]:
+            idx += 1
+            continue
+        gap_start = idx
+        while idx <= last_idx and not active[idx]:
+            idx += 1
+        gap_end = idx
+        if gap_end - gap_start > gap_trigger_frames:
+            cut_end = min(gap_end, gap_start + left_keep) * hop
+            chunk = mono[seg_start_frame * hop : cut_end].copy()
+            keep_segments.append(chunk)
+            seg_start_frame = max(gap_start + left_keep, gap_end - right_keep)
+
+    tail_end_sample = len(mono) if trim_end_frame >= n_frames else trim_end_frame * hop
+    keep_segments.append(mono[seg_start_frame * hop : tail_end_sample].copy())
+
+    splice_fade = min(int(round(0.015 * sr)), hop)
+    if len(keep_segments) == 1:
+        assembled = keep_segments[0]
+    else:
+        ramped: list[np.ndarray] = []
+        for s_idx, seg in enumerate(keep_segments):
+            if seg.size == 0:
+                continue
+            seg_c = seg.copy()
+            fade_len = min(splice_fade, seg_c.size // 4)
+            if fade_len > 0:
+                ramp = np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+                if s_idx > 0:
+                    seg_c[:fade_len] *= ramp
+                if s_idx < len(keep_segments) - 1:
+                    seg_c[-fade_len:] *= ramp[::-1]
+            ramped.append(seg_c)
+        assembled = (
+            np.concatenate(ramped)
+            if ramped
+            else mono[trim_start_frame * hop : tail_end_sample]
+        )
+
+    if float(assembled.size) / float(sr) < 3.0:
+        return _cap_and_fade(mono)
+
+    return _cap_and_fade(assembled)
 
 
 def _cast_float32_audio(val: Any) -> Any:
@@ -703,13 +799,14 @@ class TTSEngine:
                 if sr <= 0 or mono.size == 0:
                     raise RuntimeError("Qwen3-TTS generated an empty audio file.")
 
-                duration_s = float(mono.size) / float(sr)
-                if duration_s > 14.5:
-                    max_samples = int(12.0 * sr)
-                    mono = mono[:max_samples].copy()
-                    fade_len = min(int(0.02 * sr), mono.size)
-                    if fade_len > 0:
-                        mono[-fade_len:] *= np.linspace(1.0, 0.0, fade_len, dtype=np.float32)
+                raw_duration_s = float(mono.size) / float(sr)
+                mono = _trim_silences_for_cloning(mono, sr, max_duration_s=9.5)
+                final_duration_s = float(mono.size) / float(sr)
+                print(
+                    f"[voice-design] Prepared reference clip '{clean_name}': "
+                    f"{raw_duration_s:.2f}s -> {final_duration_s:.2f}s @ {sr}Hz",
+                    flush=True,
+                )
 
                 buf = io.BytesIO()
                 sf.write(buf, mono, sr, format="WAV", subtype="PCM_16")
